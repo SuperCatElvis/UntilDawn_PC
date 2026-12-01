@@ -41,6 +41,16 @@ The download includes the program (with its built-in updater), shader list, Lang
 
 See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` in the download).
 
+### v0.6.0 — In Development
+
+Work is underway on a new native renderer and supporting architecture, with a focus on graphical accuracy, performance and stability.
+
+![Estimated v0.6.0 development progress: overall 50%, renderer 85%, architecture 60%, release preparation 15%](docs/progress/overview.svg)
+
+[View detailed development progress](PROGRESS.md)
+
+*Last updated: 1 December 2026. Progress is approximate and subject to change.*
+
 ### Previously in v0.4.1
 
 v0.4.1 is a small hotfix for PCs with little memory:
