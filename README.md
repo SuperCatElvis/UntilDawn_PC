@@ -43,7 +43,7 @@ See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` 
 
 ### v0.6.0 — In Development
 
-Work is underway on a new native renderer and supporting architecture, with a focus on graphical accuracy, performance and stability.
+v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
 
 ![Estimated v0.6.0 development progress: overall 50%, renderer 85%, architecture 60%, release preparation 15%](docs/progress/overview.svg)
 
