@@ -3,20 +3,20 @@
 <rect x="0.5" y="0.5" width="719" height="222" rx="12" fill="#161b22" stroke="#30363d"/>
 <g font-family="Arial, Helvetica, sans-serif">
 <text x="24" y="37" font-size="17" font-weight="600" fill="#e6edf3" text-anchor="start">Overall Progress</text>
-<text x="696" y="37" font-size="17" font-weight="600" fill="#2ea66c" text-anchor="end">50%</text>
+<text x="696" y="37" font-size="17" font-weight="600" fill="#2ea66c" text-anchor="end">82%</text>
 <rect x="24" y="45" width="672" height="18" rx="9.0" fill="#303944"/>
-<rect x="24" y="45" width="336" height="18" rx="9" fill="#2ea66c"/>
+<rect x="24" y="45" width="551.04" height="18" rx="9" fill="#2ea66c"/>
 <text x="24" y="92" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Renderer</text>
-<text x="696" y="92" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">85%</text>
+<text x="696" y="92" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">95%</text>
 <rect x="24" y="100" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="100" width="571.2" height="10" rx="5" fill="#2ea66c"/>
+<rect x="24" y="100" width="638.4" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="136" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Architecture</text>
-<text x="696" y="136" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">60%</text>
+<text x="696" y="136" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">94%</text>
 <rect x="24" y="144" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="144" width="403.2" height="10" rx="5" fill="#e39a37"/>
+<rect x="24" y="144" width="631.68" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="180" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Release Preparation</text>
-<text x="696" y="180" font-size="14" font-weight="600" fill="#e05b60" text-anchor="end">15%</text>
+<text x="696" y="180" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">51%</text>
 <rect x="24" y="188" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="188" width="100.8" height="10" rx="5" fill="#e05b60"/>
+<rect x="24" y="188" width="342.72" height="10" rx="5" fill="#e39a37"/>
 </g>
 </svg>
