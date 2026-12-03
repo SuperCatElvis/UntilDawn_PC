@@ -3,13 +3,13 @@
 <rect x="0.5" y="0.5" width="719" height="222" rx="12" fill="#161b22" stroke="#30363d"/>
 <g font-family="Arial, Helvetica, sans-serif">
 <text x="24" y="37" font-size="17" font-weight="600" fill="#e6edf3" text-anchor="start">Overall Progress</text>
-<text x="696" y="37" font-size="17" font-weight="600" fill="#2ea66c" text-anchor="end">82%</text>
+<text x="696" y="37" font-size="17" font-weight="600" fill="#2ea66c" text-anchor="end">86%</text>
 <rect x="24" y="45" width="672" height="18" rx="9.0" fill="#303944"/>
-<rect x="24" y="45" width="551.04" height="18" rx="9" fill="#2ea66c"/>
+<rect x="24" y="45" width="577.92" height="18" rx="9" fill="#2ea66c"/>
 <text x="24" y="92" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Renderer</text>
-<text x="696" y="92" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">95%</text>
+<text x="696" y="92" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">96%</text>
 <rect x="24" y="100" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="100" width="638.4" height="10" rx="5" fill="#2ea66c"/>
+<rect x="24" y="100" width="645.12" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="136" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Architecture</text>
 <text x="696" y="136" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">94%</text>
 <rect x="24" y="144" width="672" height="10" rx="5.0" fill="#303944"/>
