@@ -49,7 +49,7 @@ v0.6.0 focuses on completing the permanent native renderer and its supporting ar
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 3 December 2026. Progress is approximate and subject to change.*
+*Last updated: 5 December 2026. Progress is approximate and subject to change.*
 
 ### Previously in v0.4.1
 
