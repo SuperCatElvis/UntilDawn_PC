@@ -1,12 +1,12 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="720" height="1216" viewBox="0 0 720 1216" role="img" aria-label="Estimated development progress">
-<title>v0.6.0 estimated development progress — updated 5 December 2026</title>
+<title>v0.6.0 estimated development progress — updated 6 December 2026</title>
 <rect x="0.5" y="0.5" width="719" height="1215" rx="12" fill="#161b22" stroke="#30363d"/>
 <g font-family="Arial, Helvetica, sans-serif">
 <text x="24" y="39" font-size="18" font-weight="600" fill="#e6edf3" text-anchor="start">Renderer</text>
 <text x="24" y="73" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Core Renderer</text>
-<text x="696" y="73" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">96%</text>
+<text x="696" y="73" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">98%</text>
 <rect x="24" y="81" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="81" width="645.12" height="10" rx="5" fill="#2ea66c"/>
+<rect x="24" y="81" width="658.56" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="117" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Geometry &amp; Environments</text>
 <text x="696" y="117" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">85%</text>
 <rect x="24" y="125" width="672" height="10" rx="5.0" fill="#303944"/>
@@ -16,13 +16,13 @@
 <rect x="24" y="169" width="672" height="10" rx="5.0" fill="#303944"/>
 <rect x="24" y="169" width="571.2" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="205" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Lighting &amp; Shadows</text>
-<text x="696" y="205" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">80%</text>
+<text x="696" y="205" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">85%</text>
 <rect x="24" y="213" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="213" width="537.6" height="10" rx="5" fill="#2ea66c"/>
+<rect x="24" y="213" width="571.2" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="249" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Post-Processing</text>
-<text x="696" y="249" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">75%</text>
+<text x="696" y="249" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">80%</text>
 <rect x="24" y="257" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="257" width="504" height="10" rx="5" fill="#e39a37"/>
+<rect x="24" y="257" width="537.6" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="293" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">UI &amp; Subtitles</text>
 <text x="696" y="293" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">95%</text>
 <rect x="24" y="301" width="672" height="10" rx="5.0" fill="#303944"/>
@@ -57,9 +57,9 @@
 <rect x="24" y="653" width="672" height="10" rx="5.0" fill="#303944"/>
 <rect x="24" y="653" width="672" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="689" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">P1c — Memory Management</text>
-<text x="696" y="689" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">95%</text>
+<text x="696" y="689" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">99%</text>
 <rect x="24" y="697" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="697" width="638.4" height="10" rx="5" fill="#2ea66c"/>
+<rect x="24" y="697" width="665.28" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="733" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">P1d — GPU Write-Back (Functional)</text>
 <text x="696" y="733" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">100%</text>
 <rect x="24" y="741" width="672" height="10" rx="5.0" fill="#303944"/>
@@ -69,13 +69,13 @@
 <rect x="24" y="785" width="672" height="10" rx="5.0" fill="#303944"/>
 <rect x="24" y="785" width="672" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="821" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">P2 — Native GPU Synchronisation</text>
-<text x="696" y="821" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">60%</text>
+<text x="696" y="821" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">90%</text>
 <rect x="24" y="829" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="829" width="403.2" height="10" rx="5" fill="#e39a37"/>
+<rect x="24" y="829" width="604.8" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="865" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">P3 — Native Display &amp; Presentation</text>
-<text x="696" y="865" font-size="14" font-weight="600" fill="#e05b60" text-anchor="end">25%</text>
+<text x="696" y="865" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">85%</text>
 <rect x="24" y="873" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="873" width="168" height="10" rx="5.0" fill="#e05b60"/>
+<rect x="24" y="873" width="571.2" height="10" rx="5.0" fill="#2ea66c"/>
 <text x="24" y="909" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">P4 — Legacy Renderer Removal</text>
 <text x="696" y="909" font-size="14" font-weight="600" fill="#e05b60" text-anchor="end">0%</text>
 <rect x="24" y="917" width="672" height="10" rx="5.0" fill="#303944"/>
@@ -84,18 +84,18 @@
 <rect x="24" y="961" width="672" height="10" rx="5.0" fill="#303944"/>
 <rect x="24" y="961" width="665.28" height="10" rx="5" fill="#2ea66c"/>
 <text x="24" y="997" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">P6 — Final Architectural Verification</text>
-<text x="696" y="997" font-size="14" font-weight="600" fill="#e05b60" text-anchor="end">12%</text>
+<text x="696" y="997" font-size="14" font-weight="600" fill="#da3633" text-anchor="end">14%</text>
 <rect x="24" y="1005" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="1005" width="80.64" height="10" rx="5" fill="#e05b60"/>
+<rect x="24" y="1005" width="94.08" height="10" rx="5" fill="#da3633"/>
 <text x="24" y="1051" font-size="18" font-weight="600" fill="#e6edf3" text-anchor="start">Release Preparation</text>
 <text x="24" y="1085" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Performance Optimisation</text>
-<text x="696" y="1085" font-size="14" font-weight="600" fill="#e05b60" text-anchor="end">28%</text>
+<text x="696" y="1085" font-size="14" font-weight="600" fill="#da3633" text-anchor="end">30%</text>
 <rect x="24" y="1093" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="1093" width="188.16" height="10" rx="5" fill="#e05b60"/>
+<rect x="24" y="1093" width="201.6" height="10" rx="5" fill="#da3633"/>
 <text x="24" y="1129" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Gameplay &amp; Stability Testing</text>
-<text x="696" y="1129" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">55%</text>
+<text x="696" y="1129" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">60%</text>
 <rect x="24" y="1137" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="1137" width="369.6" height="10" rx="5" fill="#e39a37"/>
+<rect x="24" y="1137" width="403.2" height="10" rx="5" fill="#e39a37"/>
 <text x="24" y="1173" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Hardware Compatibility</text>
 <text x="696" y="1173" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">40%</text>
 <rect x="24" y="1181" width="672" height="10" rx="5.0" fill="#303944"/>

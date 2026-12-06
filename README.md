@@ -45,11 +45,13 @@ See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` 
 
 v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
 
-![Estimated v0.6.0 development progress: overall 88%, renderer 96%, architecture 96%, release preparation 55%](docs/progress/overview.svg)
+![Estimated v0.6.0 development progress: overall 94%, renderer 98%, architecture 97%, release preparation 65%](docs/progress/overview.svg)
+
+**Latest milestone:** The permanent native renderer (NGF) now runs selected prologue scenes independently of E6. A new experimental lighting-data fix has substantially improved character visibility, scene lighting and the widespread blur. Significant graphical defects and performance limitations remain.
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 5 December 2026. Progress is approximate and subject to change.*
+*Last updated: 6 December 2026. Progress is approximate and subject to change.*
 
 ### Previously in v0.4.1
 
