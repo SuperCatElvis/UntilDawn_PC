@@ -47,11 +47,11 @@ v0.6.0 focuses on completing the permanent native renderer and its supporting ar
 
 ![Estimated v0.6.0 development progress: overall 94%, renderer 98%, architecture 97%, release preparation 65%](docs/progress/overview.svg)
 
-**Latest milestone:** The permanent native renderer (NGF) now runs selected prologue scenes independently of E6. A new experimental lighting-data fix has substantially improved character visibility, scene lighting and the widespread blur. Significant graphical defects and performance limitations remain.
+**Latest progress:** The permanent native renderer (NGF) runs selected gameplay scenes independently of E6. Four combined experimental CPU optimisations improved measured gameplay FPS by 12.4%, and scoped GPU barriers reduced measured GPU time by approximately 40–47% in two sampled gameplay windows. These changes remain experimental pending further validation; significant performance limitations and graphical issues, including hair rendering and lighting consistency, remain under investigation.
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 6 December 2026. Progress is approximate and subject to change.*
+*Last updated: 10 December 2026. Progress is approximate and subject to change.*
 
 ### Previously in v0.4.1
 
