@@ -1,0 +1,41 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="272" viewBox="0 0 720 272" role="img" aria-labelledby="title desc">
+<title id="title">v0.6.0 estimated development progress — change since 10 December 2026</title>
+<desc id="desc">Overall Progress: 95%, up 1 percentage points; Renderer: 98%; Architecture: 98%, up 1 percentage points; Release Preparation: 67%, up 2 percentage points</desc>
+<rect x="0.5" y="0.5" width="719" height="271" rx="12" fill="#161b22" stroke="#30363d"/>
+<defs><clipPath id="bar0"><rect x="24" y="95" width="672" height="18" rx="9" fill="#303944"/></clipPath><clipPath id="bar1"><rect x="24" y="150" width="672" height="10" rx="5" fill="#303944"/></clipPath><clipPath id="bar2"><rect x="24" y="194" width="672" height="10" rx="5" fill="#303944"/></clipPath><clipPath id="bar3"><rect x="24" y="238" width="672" height="10" rx="5" fill="#303944"/></clipPath></defs>
+<g font-family="Arial, Helvetica, sans-serif">
+<text x="24" y="33" font-size="17" font-weight="600" fill="#e6edf3" text-anchor="start">Progress since 10 December</text>
+<text x="696" y="33" font-size="12" font-weight="400" fill="#9da7b3" text-anchor="end">12 December 2026</text>
+<text x="24" y="57" font-size="12" font-weight="400" fill="#9da7b3" text-anchor="start">Solid = previous estimate   ·   Lighter segment = increase   ·   + = percentage points</text>
+<text x="24" y="87" font-size="17" font-weight="600" fill="#e6edf3" text-anchor="start">Overall Progress</text>
+<text x="696" y="87" font-size="17" font-weight="600" fill="#2ea66c" text-anchor="end">95%</text>
+<text x="632" y="87" font-size="13" font-weight="600" fill="#75c9a0" text-anchor="end">+1 pp</text>
+<rect x="24" y="95" width="672" height="18" rx="9" fill="#303944"/>
+<g clip-path="url(#bar0)">
+<rect x="24" y="95" width="638.4" height="18" rx="0" fill="#2ea66c"/>
+<rect x="655.68" y="95" width="6.72" height="18" rx="0" fill="#75c9a0"/>
+</g>
+<text x="24" y="142" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Renderer</text>
+<text x="696" y="142" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">98%</text>
+<rect x="24" y="150" width="672" height="10" rx="5" fill="#303944"/>
+<g clip-path="url(#bar1)">
+<rect x="24" y="150" width="658.56" height="10" rx="0" fill="#2ea66c"/>
+</g>
+<text x="24" y="186" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Architecture</text>
+<text x="696" y="186" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">98%</text>
+<text x="632" y="186" font-size="13" font-weight="600" fill="#75c9a0" text-anchor="end">+1 pp</text>
+<rect x="24" y="194" width="672" height="10" rx="5" fill="#303944"/>
+<g clip-path="url(#bar2)">
+<rect x="24" y="194" width="658.56" height="10" rx="0" fill="#2ea66c"/>
+<rect x="675.84" y="194" width="6.72" height="10" rx="0" fill="#75c9a0"/>
+</g>
+<text x="24" y="230" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Release Preparation</text>
+<text x="696" y="230" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">67%</text>
+<text x="632" y="230" font-size="13" font-weight="600" fill="#f3c77a" text-anchor="end">+2 pp</text>
+<rect x="24" y="238" width="672" height="10" rx="5" fill="#303944"/>
+<g clip-path="url(#bar3)">
+<rect x="24" y="238" width="450.24" height="10" rx="0" fill="#e39a37"/>
+<rect x="460.8" y="238" width="13.44" height="10" rx="0" fill="#f3c77a"/>
+</g>
+</g>
+</svg>

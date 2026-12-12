@@ -1,22 +1,32 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="720" height="223" viewBox="0 0 720 223" role="img" aria-label="Estimated development progress">
-<title>v0.6.0 estimated development progress — updated 10 December 2026</title>
-<rect x="0.5" y="0.5" width="719" height="222" rx="12" fill="#161b22" stroke="#30363d"/>
+<svg xmlns="http://www.w3.org/2000/svg" width="720" height="218" viewBox="0 0 720 218" role="img" aria-labelledby="title desc">
+<title id="title">v0.6.0 estimated development progress — updated 12 December 2026</title>
+<desc id="desc">Overall Progress: 95%; Renderer: 98%; Architecture: 98%; Release Preparation: 67%</desc>
+<rect x="0.5" y="0.5" width="719" height="217" rx="12" fill="#161b22" stroke="#30363d"/>
+<defs><clipPath id="bar0"><rect x="24" y="41" width="672" height="18" rx="9" fill="#303944"/></clipPath><clipPath id="bar1"><rect x="24" y="96" width="672" height="10" rx="5" fill="#303944"/></clipPath><clipPath id="bar2"><rect x="24" y="140" width="672" height="10" rx="5" fill="#303944"/></clipPath><clipPath id="bar3"><rect x="24" y="184" width="672" height="10" rx="5" fill="#303944"/></clipPath></defs>
 <g font-family="Arial, Helvetica, sans-serif">
-<text x="24" y="37" font-size="17" font-weight="600" fill="#e6edf3" text-anchor="start">Overall Progress</text>
-<text x="696" y="37" font-size="17" font-weight="600" fill="#2ea66c" text-anchor="end">94%</text>
-<rect x="24" y="45" width="672" height="18" rx="9.0" fill="#303944"/>
-<rect x="24" y="45" width="631.68" height="18" rx="9" fill="#2ea66c"/>
-<text x="24" y="92" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Renderer</text>
-<text x="696" y="92" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">98%</text>
-<rect x="24" y="100" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="100" width="658.56" height="10" rx="5" fill="#2ea66c"/>
-<text x="24" y="136" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Architecture</text>
-<text x="696" y="136" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">97%</text>
-<rect x="24" y="144" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="144" width="651.84" height="10" rx="5" fill="#2ea66c"/>
-<text x="24" y="180" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Release Preparation</text>
-<text x="696" y="180" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">65%</text>
-<rect x="24" y="188" width="672" height="10" rx="5.0" fill="#303944"/>
-<rect x="24" y="188" width="436.8" height="10" rx="5" fill="#e39a37"/>
+<text x="24" y="33" font-size="17" font-weight="600" fill="#e6edf3" text-anchor="start">Overall Progress</text>
+<text x="696" y="33" font-size="17" font-weight="600" fill="#2ea66c" text-anchor="end">95%</text>
+<rect x="24" y="41" width="672" height="18" rx="9" fill="#303944"/>
+<g clip-path="url(#bar0)">
+<rect x="24" y="41" width="638.4" height="18" rx="0" fill="#2ea66c"/>
+</g>
+<text x="24" y="88" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Renderer</text>
+<text x="696" y="88" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">98%</text>
+<rect x="24" y="96" width="672" height="10" rx="5" fill="#303944"/>
+<g clip-path="url(#bar1)">
+<rect x="24" y="96" width="658.56" height="10" rx="0" fill="#2ea66c"/>
+</g>
+<text x="24" y="132" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Architecture</text>
+<text x="696" y="132" font-size="14" font-weight="600" fill="#2ea66c" text-anchor="end">98%</text>
+<rect x="24" y="140" width="672" height="10" rx="5" fill="#303944"/>
+<g clip-path="url(#bar2)">
+<rect x="24" y="140" width="658.56" height="10" rx="0" fill="#2ea66c"/>
+</g>
+<text x="24" y="176" font-size="14" font-weight="400" fill="#e6edf3" text-anchor="start">Release Preparation</text>
+<text x="696" y="176" font-size="14" font-weight="600" fill="#e39a37" text-anchor="end">67%</text>
+<rect x="24" y="184" width="672" height="10" rx="5" fill="#303944"/>
+<g clip-path="url(#bar3)">
+<rect x="24" y="184" width="450.24" height="10" rx="0" fill="#e39a37"/>
+</g>
 </g>
 </svg>

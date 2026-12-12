@@ -1,9 +1,9 @@
 
 # Until Dawn (2015) — Native PC Recompilation
 
-**Play the original Until Dawn (2015) natively on Windows, without console emulation.**
+**Play the original Until Dawn (2015) on Windows, with native CPU execution.**
 
-This project brings the original PlayStation 4 version of Until Dawn to PC using the game's original x86-64 code, a custom Windows runtime and a Vulkan renderer.
+This project brings the original PlayStation 4 version of Until Dawn to PC using the game's original x86-64 code, a custom Windows runtime and a Vulkan renderer. The current v0.5.0 release uses the temporary E6 graphics backend; the permanent independent native renderer (NGF) is in development for v0.6.0.
 
 The game is playable from start to finish, although development is still ongoing. A complete playthrough was achieved with an earlier build, but the latest release has not yet been fully playtested.
 
@@ -45,13 +45,22 @@ See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` 
 
 v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
 
-![Estimated v0.6.0 development progress: overall 94%, renderer 98%, architecture 97%, release preparation 65%](docs/progress/overview.svg)
+![Estimated v0.6.0 development progress: overall 95%, renderer 98%, architecture 98%, release preparation 67%](docs/progress/overview.svg)
 
-**Latest progress:** The permanent native renderer (NGF) runs selected gameplay scenes independently of E6. Four combined experimental CPU optimisations improved measured gameplay FPS by 12.4%, and scoped GPU barriers reduced measured GPU time by approximately 40–47% in two sampled gameplay windows. These changes remain experimental pending further validation; significant performance limitations and graphical issues, including hair rendering and lighting consistency, remain under investigation.
+<details>
+<summary>Show progress since 10 December</summary>
+
+![Progress since the last update: overall +1, architecture +1, release preparation +2 percentage points](docs/progress/overview-changes.svg)
+
+Lighter segments show increases since the previous published estimate. The `+` labels are percentage-point gains.
+
+</details>
+
+**Latest progress:** An experimental production build now runs with E6 physically removed, NGF as its only renderer, and the remaining trap-based CPU recovery removed. Selected tests completed normally and reported substantially less flicker. Exposure and depth-of-field corrections have also been demonstrated, but remain experimental because of intermittent white flashes. The native replacement of the original graphics library is underway. Full-game validation and performance optimisation remain outstanding.
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 10 December 2026. Progress is approximate and subject to change.*
+*Last updated: 12 December 2026. Progress is approximate and subject to change.*
 
 ### Previously in v0.4.1
 
@@ -394,13 +403,13 @@ Please check logs for personal information, such as your Windows username or fol
 
 The original PS4 uses an x86-64 processor, which is also used by modern Windows PCs.
 
-This allows the game's original CPU code to run directly on Windows, without console or CPU emulation.
+This allows the game's original CPU code to run directly on Windows without CPU emulation. The current release uses E6 for graphics; v0.6.0 is replacing it with an independent native renderer, with complete removal of emulation and legacy dependencies as the goal.
 
 The project provides:
 
 - **A custom loader** that loads the original game files and starts the game.
 - **A Windows compatibility layer** that replaces the PS4 system functions needed by the game.
-- **A custom Vulkan renderer** that translates the original graphics commands and shaders for modern PC graphics cards.
+- **A custom Vulkan renderer** that translates the original graphics commands and shaders for modern PC graphics cards in the current release.
 - **Shader caching** to reduce compilation stutters on future launches.
 
 The original game code, graphics, audio and other assets come from your own game files.
