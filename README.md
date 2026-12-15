@@ -45,22 +45,22 @@ See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` 
 
 v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
 
-![Estimated v0.6.0 development progress: overall 95%, renderer 98%, architecture 98%, release preparation 67%](docs/progress/overview.svg)
+![Estimated v0.6.0 development progress: overall 96%, renderer 99%, architecture 99%, release preparation 76%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 10 December</summary>
+<summary>Show progress since 12 December</summary>
 
-![Progress since the last update: overall +1, architecture +1, release preparation +2 percentage points](docs/progress/overview-changes.svg)
+![Progress since the last update: overall +1, renderer +1, architecture +1, release preparation +9 percentage points](docs/progress/overview-changes.svg)
 
 Lighter segments show increases since the previous published estimate. The `+` labels are percentage-point gains.
 
 </details>
 
-**Latest progress:** An experimental production build now runs with E6 physically removed, NGF as its only renderer, and the remaining trap-based CPU recovery removed. Selected tests completed normally and reported substantially less flicker. Exposure and depth-of-field corrections have also been demonstrated, but remain experimental because of intermittent white flashes. The native replacement of the original graphics library is underway. Full-game validation and performance optimisation remain outstanding.
+**Latest progress:** The independent NGF development baseline now includes reduced CPU contention, persistent native GPU memory reuse, batched uploads and earlier GPU completion signalling. In repeatable lodge exterior tests, median frame time fell from approximately 76–79 ms to 51–52 ms (roughly 13 to 19–20 FPS equivalent). These are selected development benchmarks, not full-game performance claims. Character fur has rendered correctly in selected scenes, and new automated diagnostics are identifying intermittent graphical defects. Missing menu backgrounds, square artefacts, lighting flicker and snow streaks remain under investigation. Native graphics library replacement, sustained 30 FPS and full-game/hardware validation are still outstanding. No release date is confirmed.
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 12 December 2026. Progress is approximate and subject to change.*
+*Last updated: 15 December 2026. Progress is approximate and subject to change.*
 
 ### Previously in v0.4.1
 

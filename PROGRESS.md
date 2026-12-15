@@ -4,12 +4,12 @@
 
 v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
 
-**Last updated: 12 December 2026**
+**Last updated: 15 December 2026**
 
-![Estimated overall development progress: 95%, renderer 98%, architecture 98%, release preparation 67%](docs/progress/overview.svg)
+![Estimated overall development progress: 96%, renderer 99%, architecture 99%, release preparation 76%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 10 December</summary>
+<summary>Show progress since 12 December</summary>
 
 ![Overall development progress since the previous published estimate, with lighter segments showing recent increases](docs/progress/overview-changes.svg)
 
@@ -22,15 +22,27 @@ v0.6.0 focuses on completing the permanent native renderer and its supporting ar
 <details>
 <summary>Show recent progress — previous estimates and new gains</summary>
 
-![Detailed milestone estimates and percentage-point increases since 10 December 2026](docs/progress/details-changes.svg)
+![Detailed milestone estimates and percentage-point increases since 12 December 2026](docs/progress/details-changes.svg)
 
-The solid part of each bar represents the previous estimate. The lighter segment represents progress since the last published update on 10 December. The `+` labels are percentage-point increases, not relative percentage growth.
+The solid part of each bar represents the previous estimate. The lighter segment represents progress since the last published update on 12 December. The `+` labels are percentage-point increases, not relative percentage growth.
 
 </details>
 
 **Colour key:** Red = 0–39%; orange = 40–79%; green = 80–100%. Overall progress is always green. Lighter segments in the comparison view indicate increases since the previous update.
 
 ## Latest development progress
+
+### Major performance and testing milestone (15 December)
+
+- **Accepted native renderer improvements:** the development baseline now incorporates reduced recording-lock contention, a persistent native VRAM read mirror, an adaptive 512 MB write-back ring on systems with sufficient RAM, batched GPU uploads and earlier frame-label signalling. The accepted baseline is `w50_n189`, with the previous `n161` configuration retained as a rollback. These changes operate within NGF; E6 remains a separate development reference only.
+- **Measured performance:** in the lodge exterior, earlier baseline tests reported approximately 98 ms per frame; subsequent accepted improvements reduced this to about 75 ms. The latest n189 validation measured 51–52 ms median in the exterior and 48–50 ms in the kitchen. In the controlled early-label comparison, the previous configuration measured 76–79 ms, so the exterior improved from approximately 13 to 19–20 FPS equivalent. The later switch-off check measured 76 ms. These are selected scene timings on the development PC, not sustained minimum FPS or whole-game performance claims. The 30 FPS development milestone and sustained 60 FPS goal remain outstanding.
+- **CPU/GPU overlap:** NGF now signals selected completion labels after the relevant GPU work and required memory write-back have finished, allowing the game CPU to begin subsequent work while the GPU completes the remaining frame. A rare crash exposed a split-point bookkeeping defect; the correction preserves matching positions and serial numbers and safely delays labels on overflow. The eight-entry configuration was faster than the 32-entry experiment. n189 completed its reported stability, menu and graphical validation runs without crashes or the previously observed dark/old-camera frames. Extended full-game validation remains necessary.
+- **Memory and upload efficiency:** the native read mirror reuses GPU-resident data instead of repeatedly copying unchanged buffers. A GPU ordering barrier corrected the initial menu dropout regression in targeted tests. The adaptive write-back ring reduced deferred transfers and completion delays on the development machine, while batched uploads lowered measured GPU work. A separate changed-data-only write-back experiment caused incorrect clothing shading and remains disabled. Other multithreading and early GPU batching experiments were parked after failing to improve frame time.
+- **Graphical progress and first launch:** isolated empty-profile testing confirmed that brightness calibration responds to input, New Story reaches the prologue, and save/settings files are created without touching existing saves. Beth's fur looks correct in selected footage; broader fur and transparency validation is outstanding. Missing Control Options backgrounds, brightness-screen ghosting and the dark/missing background behind Sam remain unresolved. Sam's intermittent rectangular artefacts have been narrowed to a rendering pass before temporal anti-aliasing in affected captures, but the exact cause is not confirmed. Beth's beanie/window flicker, foliage patches, Dr Hill UI glitches and stretched snow particles are also tracked.
+- **Diagnostic tooling:** the development-only first-divergence analyser compares colour, alpha and depth across rendering passes, supports configurable regional comparisons and additional image formats, and generates difference maps. A rolling capture system now detects and groups short graphical defects, including Sam's rectangles and lodge lighting flicker, automatically saving the surrounding frames. Camera-based alignment has been demonstrated for gameplay cuts; reliable cutscene camera tracking is still being refined. False positives from cached UI draws and intended title animation are being filtered. These diagnostics remain disabled during performance benchmarks and do not replace visual inspection against the original PS4 game.
+- **Native architecture:** the missing Scaleform draw is still being traced through the original game functions. Command-buffer replay has not recovered it. No runtime PM4 interpreter, emulation path or E6 fallback has been added to the production renderer. The original graphics library's remaining command generation and the final architecture audit are still outstanding.
+- **Benchmark integrity:** a release-build option-removal bug was discovered and fixed in n190. Affected earlier on/off experiments require review where applicable; the corrected early-label switch-off check confirms the expected return to approximately 76 ms. The current accepted n189 baseline is protected while newer diagnostic builds are evaluated.
+- **Next milestone:** once the heavier prologue scenes sustain 30 FPS, repeatable performance and graphical testing will expand to Chapter 1 with Sam, the Chapter 2 recap/movie and opening, cave sections, Chapter 5 with Mike at the sanatorium, and Chapter 6 with Chris and Ashley. Repeat those benchmarks at 45 and 60 FPS, with full-game stability and actual hardware testing before release.
 
 ### Major architectural milestone — independent production build (12 December)
 
@@ -85,42 +97,42 @@ The solid part of each bar represents the previous estimate. The lighter segment
 ## Current focus
 
 - Complete the native graphics library replacement and verify that the production implementation no longer generates or interprets PS4 GPU commands, contains no E6 dependency or emulation fallback, and preserves correct game behaviour.
-- Stabilise the demonstrated exposure and depth-of-field correction; resolve remaining hair, depth, geometry, material, fog, lighting and flickering defects against the original PS4 game.
+- Use the new diagnostic tools to resolve intermittent square artefacts, missing UI backgrounds, brightness ghosting, character and exterior lighting flicker, foliage, snow particles and remaining depth-of-field and transparency defects against the original PS4 game.
 - Complete native memory, synchronisation and presentation correctness across longer gameplay windows and chapter transitions; retain zero-loss requirements.
 - Work towards a graphically correct, stable, playable development build at sustained 30 FPS at 1080p on the development PC. This is a development milestone, not a release commitment. The longer-term sustained 60 FPS and stretch 120 FPS targets remain unchanged.
-- Complete full-game stability, original-game visual comparisons and real hardware compatibility testing before release.
+- At sustained 30 FPS in the heavier prologue scenes, expand the benchmark suite to the nominated chapter openings, movie playback, caves and later character sequences; repeat at 45 and 60 FPS. Complete full-game stability, original-game visual comparisons and real hardware compatibility testing before release.
 
 ## Compatibility and release status
 
 Development testing is currently focused on the original game with update 1.03. CPU-only v1.00 tests have passed in selected prologue scenes, but native renderer support for v1.00 is still outstanding. Actual GPU development testing is on an NVIDIA RTX 3090 Ti. AMD and Intel hardware validation remains outstanding; simulated capability and memory-pressure tests are not substitutes for real hardware testing.
 
-The permanent renderer remains an experimental development build. Selected gameplay has been demonstrated with E6 physically removed, and graphical and performance improvements have been measured. Full integration, native graphics library replacement, final independent architectural verification, full-game stability testing, visual parity and sustained performance targets remain pending. The current public release is still v0.5.0. No release date is confirmed.
+The permanent renderer is still in development. The accepted n189 configuration includes early GPU completion signalling and native memory optimisations, with measured performance and stability improvements in selected prologue and menu tests. Native graphics library replacement, final independent architectural verification, full-game stability testing, visual parity and sustained performance targets remain pending. The current public release is still v0.5.0. No release date is confirmed.
 
 ## About these estimates
 
-These figures are subjective development estimates, not measured completion percentages, visual accuracy scores or guarantees of release timing. Overall and category estimates are separate judgments, not arithmetic averages. Renderer estimates describe implementation progress rather than visual parity. Experimental progress is included where a working implementation or measurable improvement has been demonstrated, even when integration or validation remains outstanding. The exposure correction is not yet accepted, and P4 and P6 are not formally complete. The comparison views use the previous published estimates from 10 December; no separate 11 December snapshot is available. Gains are expressed in percentage points. Performance and compatibility estimates remain conservative because the game is still slow and the minimum hardware target is unverified.
+These figures are subjective development estimates, not measured completion percentages, visual accuracy scores or guarantees of release timing. Overall and category estimates are separate judgments, not arithmetic averages. Renderer estimates describe implementation progress rather than visual parity. Experimental progress is included where a working implementation or measurable improvement has been demonstrated, even when integration or validation remains outstanding. The fur estimate reflects successful selected-scene rendering, not all fur assets. Testing progress reflects expanded diagnostic capabilities and targeted validation, not completed cross-chapter testing. P2, P4 and P6 are not formally complete. The comparison views use the previous published estimates from 12 December. Gains are expressed in percentage points. Performance and compatibility estimates remain conservative because the game is still slow and the minimum hardware target is unverified.
 
 <details>
 <summary>Text version of detailed milestones</summary>
 
 ### Renderer
 
-| Milestone | Estimated progress | Change since 10 December |
+| Milestone | Estimated progress | Change since 12 December |
 |---|---:|---:|
-| Core Renderer | 98% | — |
-| Geometry & Environments | 88% | +1 pp |
-| Textures & Materials | 88% | +1 pp |
-| Lighting & Shadows | 90% | +3 pp |
-| Post-Processing | 85% | +5 pp |
+| Core Renderer | 99% | +1 pp |
+| Geometry & Environments | 90% | +2 pp |
+| Textures & Materials | 90% | +2 pp |
+| Lighting & Shadows | 94% | +4 pp |
+| Post-Processing | 95% | +10 pp |
 | UI & Subtitles | 95% | — |
 | Tessellation | 80% | — |
-| Hair & Transparency | 92% | +2 pp |
-| Fur Rendering | 65% | — |
+| Hair & Transparency | 95% | +3 pp |
+| Fur Rendering | 85% | +20 pp |
 | Native Geometry Shaders | 85% | — |
 
 ### Architecture
 
-| Milestone | Estimated progress | Change since 10 December |
+| Milestone | Estimated progress | Change since 12 December |
 |---|---:|---:|
 | P0 — Native Functionality | 100% | — |
 | P1a — Shared GPU Memory | 100% | — |
@@ -128,18 +140,18 @@ These figures are subjective development estimates, not measured completion perc
 | P1c — Memory Management | 99% | — |
 | P1d — GPU Write-Back (Functional) | 100% | — |
 | P1e — CPU-Write Tracking | 100% | — |
-| P2 — Native GPU Synchronisation | 93% | +1 pp |
-| P3 — Native Display & Presentation | 97% | +7 pp |
-| P4 — Legacy Renderer Removal | 90% | +90 pp |
+| P2 — Native GPU Synchronisation | 98% | +5 pp |
+| P3 — Native Display & Presentation | 98% | +1 pp |
+| P4 — Legacy Renderer Removal | 98% | +8 pp |
 | P5 — Native CPU Independence | 99% | — |
-| P6 — Final Architectural Verification | 50% | +36 pp |
+| P6 — Final Architectural Verification | 75% | +25 pp |
 
 ### Release Preparation
 
-| Milestone | Estimated progress | Change since 10 December |
+| Milestone | Estimated progress | Change since 12 December |
 |---|---:|---:|
-| Performance Optimisation | 40% | +5 pp |
-| Gameplay & Stability Testing | 65% | +2 pp |
+| Performance Optimisation | 60% | +20 pp |
+| Gameplay & Stability Testing | 77% | +12 pp |
 | Hardware Compatibility | 40% | — |
 
 </details>
