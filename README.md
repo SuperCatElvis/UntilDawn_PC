@@ -45,22 +45,22 @@ See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` 
 
 v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
 
-![Estimated v0.6.0 development progress: overall 96%, renderer 99%, architecture 99%, release preparation 76%](docs/progress/overview.svg)
+![Estimated v0.6.0 development progress: overall 96%, renderer 99%, architecture 99%, release preparation 80%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 12 December</summary>
+<summary>Show progress since 15 December</summary>
 
-![Progress since the last update: overall +1, renderer +1, architecture +1, release preparation +9 percentage points](docs/progress/overview-changes.svg)
+![Progress since the last update: overall unchanged, renderer unchanged, architecture unchanged, release preparation +4 percentage points](docs/progress/overview-changes.svg)
 
 Lighter segments show increases since the previous published estimate. The `+` labels are percentage-point gains.
 
 </details>
 
-**Latest progress:** The independent NGF development baseline now includes reduced CPU contention, persistent native GPU memory reuse, batched uploads and earlier GPU completion signalling. In repeatable lodge exterior tests, median frame time fell from approximately 76–79 ms to 51–52 ms (roughly 13 to 19–20 FPS equivalent). These are selected development benchmarks, not full-game performance claims. Character fur has rendered correctly in selected scenes, and new automated diagnostics are identifying intermittent graphical defects. Missing menu backgrounds, square artefacts, lighting flicker and snow streaks remain under investigation. Native graphics library replacement, sustained 30 FPS and full-game/hardware validation are still outstanding. No release date is confirmed.
+**Latest progress:** Native CPU/GPU memory management has undergone a comprehensive review, with experimental corrections to resource ownership, partial updates, copy ordering and memory visibility. Targeted tests show promising improvements to lighting flicker and character shading, but intermittent character-rendering regressions remain under investigation. New deterministic and randomised memory tests and content-matched graphical diagnostics improve validation reliability. The first independent NGF pre-release is being prepared: it may ship below 30 FPS once stability and graphical regression checks pass, with remaining known issues documented. A separate native shared-access Vulkan memory prototype is being scoped in parallel. No release date is confirmed.
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 15 December 2026. Progress is approximate and subject to change.*
+*Last updated: 19 December 2026. Progress is approximate and subject to change.*
 
 ### Previously in v0.4.1
 
