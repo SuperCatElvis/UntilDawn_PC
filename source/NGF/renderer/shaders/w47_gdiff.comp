@@ -1,0 +1,28 @@
+#version 450
+// w47 G-DIFF (--ngf-mem-gdiff, dev, OFF): one write-back piece of the kept region, compared on the GPU with the content of its
+// last write-back (the shadow buffer). One work group per 4 KB page of game memory covered by the piece.
+//   changed (or forced): the page's bytes go to the host ring (as UDR_OP_COPY_TO_HOST would put them) and into the shadow; flag 1 (2 forced)
+//   unchanged: nothing is copied; flag 0 - the page is already in game memory (or the CPU changed it since, and its words stay)
+// Compiled with glslc (Vulkan SDK) into w47_gdiff_spv.h; standard GLSL 450 / SPIR-V 1.0, no extensions.
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Kept { uint k[]; };
+layout(std430, set = 0, binding = 1) buffer Shadow { uint s[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Host { uint h[]; };
+layout(std430, set = 0, binding = 3) writeonly buffer Flags { uint f[]; };
+layout(push_constant) uniform P { uint koff, hoff, bytes, fidx, nf, force; } p;
+shared uint diff;
+void main() {
+    uint j = gl_WorkGroupID.x, t = gl_LocalInvocationIndex, xa = p.koff & 4095u;
+    uint lo = j == 0u ? 0u : j * 4096u - xa;
+    uint hi = min(p.bytes, (j + 1u) * 4096u - xa);
+    uint w0 = lo >> 2, w1 = hi >> 2, kw = p.koff >> 2, hw = p.hoff >> 2;
+    if (t == 0u) diff = p.force;
+    barrier();
+    uint d = 0u;
+    for (uint w = w0 + t; w < w1; w += 64u) if (k[kw + w] != s[kw + w]) d = 1u;
+    if (d != 0u) atomicOr(diff, 1u);
+    barrier();
+    uint dd = diff;
+    if (dd != 0u) for (uint w = w0 + t; w < w1; w += 64u) { uint v = k[kw + w]; h[hw + w] = v; s[kw + w] = v; }
+    if (t == 0u) f[(p.fidx + j) % p.nf] = dd == 0u ? 0u : (p.force != 0u ? 2u : 1u);
+}

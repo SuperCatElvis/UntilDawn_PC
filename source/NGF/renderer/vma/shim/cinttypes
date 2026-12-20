@@ -1,0 +1,3 @@
+// udr VMA shim: <cinttypes>. Only PRIu32 / PRIu64 for the stats string, which udr_vma.cpp disables (VMA_STATS_STRING_ENABLED 0).
+#pragma once
+#include <stdint.h>

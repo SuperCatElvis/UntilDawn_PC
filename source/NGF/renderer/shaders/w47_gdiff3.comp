@@ -1,0 +1,48 @@
+#version 450
+// w47 G-DIFF gd3 (--ngf-mem-gdiff [--ngf-mem-gdiff-arena], dev, OFF): batched compare; one work group per 4 KB page of a write-back piece.
+// Record {koff, hoff, bytes, fidx, force, j, ap, ci}. ap == 0: gd2 behaviour (copy to hoff + offset, force from the record).
+// ap > 0 (arena): a changed page gets a slot in the frame's arena (hoff .. hoff + ap pages) from counter ci; shadow validity is kept per page
+// on the GPU (vbuf); a page that does not fit is flagged 3 and left untouched (shadow and validity unchanged).
+layout(local_size_x = 64) in;
+layout(std430, set = 0, binding = 0) readonly buffer Kept { uint k[]; };
+layout(std430, set = 0, binding = 1) buffer Shadow { uint s[]; };
+layout(std430, set = 0, binding = 2) writeonly buffer Host { uint h[]; };
+layout(std430, set = 0, binding = 3) buffer Flags { uint f[]; };
+layout(std430, set = 0, binding = 4) readonly buffer Tab { uint tb[]; };
+layout(std430, set = 0, binding = 5) buffer Valid { uint vb[]; };
+layout(push_constant) uniform P { uint nf; } p;
+shared uint diff, slot;
+void main() {
+    uint g = gl_WorkGroupID.x * 8u, t = gl_LocalInvocationIndex;
+    uint koff = tb[g], hoff = tb[g + 1u], bytes = tb[g + 2u], fidx = tb[g + 3u], force = tb[g + 4u], j = tb[g + 5u], ap = tb[g + 6u], ci = tb[g + 7u];
+    uint xa = koff & 4095u;
+    uint lo = j == 0u ? 0u : j * 4096u - xa;
+    uint hi = min(bytes, (j + 1u) * 4096u - xa);
+    uint w0 = lo >> 2, w1 = hi >> 2, kw = koff >> 2, hw = hoff >> 2;
+    uint pg = (koff >> 12) + j;
+    uint full = (hi - lo == 4096u) ? 1u : 0u;
+    if (ap != 0u) force = vb[pg] == 0u ? 1u : 0u;
+    if (t == 0u) diff = force;
+    barrier();
+    uint d = 0u;
+    for (uint w = w0 + t; w < w1; w += 64u) if (k[kw + w] != s[kw + w]) d = 1u;
+    if (d != 0u) atomicOr(diff, 1u);
+    barrier();
+    uint dd = diff, fl = 0u;
+    if (dd != 0u) {
+        if (ap == 0u) {
+            for (uint w = w0 + t; w < w1; w += 64u) { uint v = k[kw + w]; h[hw + w] = v; s[kw + w] = v; }
+            fl = force != 0u ? 2u : 1u;
+        } else {
+            if (t == 0u) slot = atomicAdd(f[p.nf + ci], 1u);
+            barrier();
+            uint sl = slot;
+            if (sl < ap) {
+                for (uint w = w0 + t; w < w1; w += 64u) { uint v = k[kw + w]; h[hw + sl * 1024u + ((kw + w) & 1023u)] = v; s[kw + w] = v; }
+                fl = (force != 0u ? 2u : 1u) | ((sl + 1u) << 2);
+                if (t == 0u && full != 0u) vb[pg] = 1u;
+            } else fl = 3u;
+        }
+    }
+    if (t == 0u) f[(fidx + j) % p.nf] = fl;
+}

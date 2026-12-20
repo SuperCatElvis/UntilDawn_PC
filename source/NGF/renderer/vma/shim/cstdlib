@@ -1,0 +1,7 @@
+// udr VMA shim: freestanding <cstdlib>. size_t / NULL only. _aligned_malloc / _aligned_free are DECLARED for VMA's unused
+// Windows default (vma_aligned_alloc); udr_vma.cpp overrides VMA_SYSTEM_ALIGNED_MALLOC / FREE, so neither is referenced
+// (verified: no new import, see NOTES milestone 4 import table).
+#pragma once
+#include <stddef.h>
+extern "C" void *_aligned_malloc(size_t size, size_t alignment);
+extern "C" void _aligned_free(void *p);

@@ -1,0 +1,3 @@
+// udr VMA shim (w46_p2p3 milestone 4): freestanding <cstdint>. Our own header; clang's builtin <stdint.h> is freestanding-safe.
+#pragma once
+#include <stdint.h>

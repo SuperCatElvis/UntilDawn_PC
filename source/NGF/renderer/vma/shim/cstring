@@ -1,0 +1,18 @@
+// udr VMA shim: freestanding <cstring>. memcpy / memset are the program's own (runtime e3_platform.h; test programs define
+// them); strlen / memcmp / memmove are renamed to local inline versions so no new symbol or import is created.
+#pragma once
+#include <stddef.h>
+extern "C" void *memcpy(void *d, const void *s, size_t n);
+extern "C" void *memset(void *d, int c, size_t n);
+static inline size_t udr_vma_strlen(const char *s) { size_t n = 0; while (s[n]) n++; return n; }
+static inline int udr_vma_memcmp(const void *a, const void *b, size_t n) {
+    const unsigned char *p = (const unsigned char *)a, *q = (const unsigned char *)b;
+    for (size_t i = 0; i < n; i++) if (p[i] != q[i]) return p[i] < q[i] ? -1 : 1;
+    return 0; }
+static inline void *udr_vma_memmove(void *d, const void *s, size_t n) {
+    unsigned char *a = (unsigned char *)d; const unsigned char *b = (const unsigned char *)s;
+    if (a < b) { for (size_t i = 0; i < n; i++) a[i] = b[i]; } else { while (n--) a[n] = b[n]; }
+    return d; }
+#define strlen udr_vma_strlen
+#define memmove udr_vma_memmove
+#define memcmp udr_vma_memcmp

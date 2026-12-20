@@ -1,0 +1,7 @@
+// udr VMA shim: the subset of <type_traits> VMA needs (std::remove_reference for std::forward).
+#pragma once
+namespace std {
+template <class T> struct remove_reference { typedef T type; };
+template <class T> struct remove_reference<T &> { typedef T type; };
+template <class T> struct remove_reference<T &&> { typedef T type; };
+}
