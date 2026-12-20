@@ -21,25 +21,26 @@ This is an unofficial fan project and is not affiliated with Sony Interactive En
 
 ## Download
 
-**[Download the latest release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/latest)**
+**[Download the latest pre-release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix)** | **[Download the latest stable release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/latest)**
 
-**Current pre-release: [v0.6.0 Pre-Release 1](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0)** — Release date: 20 December 2026 (experimental, native renderer)
+**Current pre-release: [v0.6.0 Pre-Release 1.1 (Hotfix)](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix)** — Release date: 20 December 2026 (experimental, native renderer)
 
-**Current stable release: [v0.5.0](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.0)** — Release date: 25 November 2026 (Temp E6 renderer)
+**Current stable release: [v0.5.0](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.0)** — Release date: 25 November 2026 (temporary E6 renderer)
 
-Download `UntilDawn_PC_v0.6.0.zip` (or `UntilDawn_PC_v0.5.0.zip`) from the release's Assets section.
+Download `UntilDawn_PR1_Hotfix_v0.6.0.zip` (or `UntilDawn_PC_v0.5.0.zip` for the stable release) from the release's Assets section.
 
 The v0.6.0 download includes the program (with its built-in updater), the shader seed (lists and checksums only, no game data), Language Importer, compatibility tester and documentation. Game files are not included.
 
-### What's new in v0.6.0 Pre-Release 1
+### What's new in v0.6.0 Pre-Release 1.1 (Hotfix)
 
 - **Native renderer (NGF):** In development since October 2026, NGF completely replaces the temporary E6 graphics backend and its supporting architecture with the project's own fully native Vulkan rendering system.
-- **Shader precompilation from your own game files:** a small shader seed (lists and checksums only, audited to contain no shader code or game data) tells the program which shaders to prepare before gameplay. In the prologue, on the development PC, shaders compiled during gameplay dropped from about 1,975 to about 110 and total shader waiting from about 10 s to 1.5 s. First-start preparation took 7–9 s there.
-- **Fixed** an occasional 10–20 second freeze found during pre-release testing.
-- **Native-renderer corrections:** fur, fibres and Beth's hair, shadow filtering, speckles in Sam's hair, UI backgrounds, CPU/GPU overlap.
-- **Experimental:** below 30 FPS in demanding scenes, occasional lodge lighting flicker, and tested on one PC only (NVIDIA RTX 3090 Ti; AMD and Intel untested). See the known issues.
+- **Fixed issue #30:** The game could unexpectedly close after approximately 50 seconds on the first-launch Brightness Adjustment screen.
+- **Fixed:** A developer-only memory consistency check could unnecessarily close the game during normal gameplay.
+- **Existing shader cache, saves and settings are preserved.**
 
-See the [v0.6.0 changelog](docs/releases/v0.6.0.md) (also `CHANGELOG_v0.6.0.md` in the download).
+Existing Pre-Release 1 users can install the hotfix by replacing `UntilDawn.exe`. Pre-release updates must be downloaded manually, as they are not distributed through the automatic updater.
+
+See the [Pre-Release 1.1 release notes](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix).
 
 ### Previously in v0.5.0
 
