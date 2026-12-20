@@ -23,13 +23,25 @@ This is an unofficial fan project and is not affiliated with Sony Interactive En
 
 **[Download the latest release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/latest)**
 
-**Current version: [v0.5.0](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.0)** — Release date: 25 November 2026
+**Current pre-release: [v0.6.0 Pre-Release 1](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0)** — Release date: 20 December 2026 (experimental, native renderer)
 
-Download `UntilDawn_PC_v0.5.0.zip` from the release's Assets section.
+**Current stable release: [v0.5.0](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.0)** — Release date: 25 November 2026 (Temp E6 renderer)
 
-The download includes the program (with its built-in updater), shader list, Language Importer, compatibility tester and documentation. Game files are not included.
+Download `UntilDawn_PC_v0.6.0.zip` (or `UntilDawn_PC_v0.5.0.zip`) from the release's Assets section.
 
-### What's new in v0.5.0
+The v0.6.0 download includes the program (with its built-in updater), the shader seed (lists and checksums only, no game data), Language Importer, compatibility tester and documentation. Game files are not included.
+
+### What's new in v0.6.0 Pre-Release 1
+
+- **Native renderer (NGF):** In development since October 2026, NGF completely replaces the temporary E6 graphics backend and its supporting architecture with the project's own fully native Vulkan rendering system.
+- **Shader precompilation from your own game files:** a small shader seed (lists and checksums only, audited to contain no shader code or game data) tells the program which shaders to prepare before gameplay. In the prologue, on the development PC, shaders compiled during gameplay dropped from about 1,975 to about 110 and total shader waiting from about 10 s to 1.5 s. First-start preparation took 7–9 s there.
+- **Fixed** an occasional 10–20 second freeze found during pre-release testing.
+- **Native-renderer corrections:** fur, fibres and Beth's hair, shadow filtering, speckles in Sam's hair, UI backgrounds, CPU/GPU overlap.
+- **Experimental:** below 30 FPS in demanding scenes, occasional lodge lighting flicker, and tested on one PC only (NVIDIA RTX 3090 Ti; AMD and Intel untested). See the known issues.
+
+See the [v0.6.0 changelog](docs/releases/v0.6.0.md) (also `CHANGELOG_v0.6.0.md` in the download).
+
+### Previously in v0.5.0
 
 - **Automatic updater** built into `UntilDawn.exe` (on by default; `update_check = 0` turns it off).
 - **CUSA00194 (Europe 1) supported** as well as CUSA02636, with update 1.03. CUSA00359 (Americas) is experimental.
@@ -41,26 +53,30 @@ The download includes the program (with its built-in updater), shader list, Lang
 
 See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` in the download).
 
-### v0.6.0 — In Development
+### v0.6.0 — Development Progress
 
-v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
+v0.6.0 completes the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. Pre-Release 1 is the first public build of it.
 
-![Estimated v0.6.0 development progress: overall 96%, renderer 99%, architecture 99%, release preparation 80%](docs/progress/overview.svg)
+![Estimated v0.6.0 development progress: overall 97%, renderer 99%, architecture 99%, release preparation 88%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 15 December</summary>
+<summary>Show progress since 19 December</summary>
 
-![Progress since the last update: overall unchanged, renderer unchanged, architecture unchanged, release preparation +4 percentage points](docs/progress/overview-changes.svg)
+![Progress since the last update: overall +1, renderer unchanged, architecture unchanged, release preparation +8 percentage points](docs/progress/overview-changes.svg)
 
 Lighter segments show increases since the previous published estimate. The `+` labels are percentage-point gains.
 
 </details>
 
-**Latest progress:** Native CPU/GPU memory management has undergone a comprehensive review, with experimental corrections to resource ownership, partial updates, copy ordering and memory visibility. Targeted tests show promising improvements to lighting flicker and character shading, but intermittent character-rendering regressions remain under investigation. New deterministic and randomised memory tests and content-matched graphical diagnostics improve validation reliability. The first independent NGF pre-release is being prepared: it may ship below 30 FPS once stability and graphical regression checks pass, with remaining known issues documented. A separate native shared-access Vulkan memory prototype is being scoped in parallel. No release date is confirmed.
+**Latest progress:**
+- **First pre-release:** v0.6.0 Pre-Release 1 ships the native renderer.
+- **Shader precompilation:** a new native precompiler prepares shaders before gameplay from the player's own game files, guided by an audited shader seed, with an indexed, hash-verified lookup. Compilation stutter in the prologue is now close to a warm-cache start.
+- **Freeze fix:** an occasional 10–20 second freeze found in testing was traced to a GPU completion marker being held until a timeout, and fixed at its cause.
+- **Next:** wider shader coverage through automated chapter tours, faster first-start preparation, the shared-access memory architecture and further performance work.
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 19 December 2026. Progress is approximate and subject to change.*
+*Last updated: 20 December 2026. Progress is approximate and subject to change.*
 
 ### Previously in v0.4.1
 
