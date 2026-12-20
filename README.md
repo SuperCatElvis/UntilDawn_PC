@@ -70,10 +70,10 @@ Lighter segments show increases since the previous published estimate. The `+` l
 </details>
 
 **Latest progress:**
-- **First pre-release:** v0.6.0 Pre-Release 1 ships the native renderer.
-- **Shader precompilation:** a new native precompiler prepares shaders before gameplay from the player's own game files, guided by an audited shader seed, with an indexed, hash-verified lookup. Compilation stutter in the prologue is now close to a warm-cache start.
-- **Freeze fix:** an occasional 10–20 second freeze found in testing was traced to a GPU completion marker being held until a timeout, and fixed at its cause.
-- **Next:** wider shader coverage through automated chapter tours, faster first-start preparation, the shared-access memory architecture and further performance work.
+- **Pre-Release 1.1 published:** fixes two developer checks that could close the game, including the first-launch brightness-screen crash (issue #30). Existing saves, settings and shader cache are preserved.
+- **Missing geometry:** an experimental correction restores cave walls and some cable-car rocks, without a measured performance regression in targeted testing. Further validation and lighting corrections are needed.
+- **Lighting flicker:** native read-mirror isolation and additional graphics/compute tests are underway.
+- **Next (Pre-Release 2):** missing geometry, UI fixes, particle and light-shaft artefacts, remaining lighting issues, lower-VRAM behaviour and performance towards 30 FPS in demanding scenes.
 
 [View detailed development progress](PROGRESS.md)
 
