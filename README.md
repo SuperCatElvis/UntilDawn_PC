@@ -58,12 +58,12 @@ See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` 
 
 v0.6.0 completes the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. Pre-Release 1 is the first public build of it.
 
-![Estimated v0.6.0 development progress: overall 97%, renderer 99%, architecture 99%, release preparation 88%](docs/progress/overview.svg)
+![Estimated v0.6.0 development progress: overall 98%, renderer 99%, architecture 99%, release preparation 91%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 19 December</summary>
+<summary>Show progress since 20 December</summary>
 
-![Progress since the last update: overall +1, renderer unchanged, architecture unchanged, release preparation +8 percentage points](docs/progress/overview-changes.svg)
+![Progress since the last update: overall +1, renderer unchanged, architecture unchanged, release preparation +3 percentage points](docs/progress/overview-changes.svg)
 
 Lighter segments show increases since the previous published estimate. The `+` labels are percentage-point gains.
 
@@ -71,13 +71,13 @@ Lighter segments show increases since the previous published estimate. The `+` l
 
 **Latest progress:**
 - **Pre-Release 1.1 published:** fixes two developer checks that could close the game, including the first-launch brightness-screen crash (issue #30). Existing saves, settings and shader cache are preserved.
-- **Missing geometry:** an experimental correction restores cave walls and some cable-car rocks, without a measured performance regression in targeted testing. Further validation and lighting corrections are needed.
-- **Lighting flicker:** native read-mirror isolation and additional graphics/compute tests are underway.
-- **Next (Pre-Release 2):** missing geometry, UI fixes, particle and light-shaft artefacts, remaining lighting issues, lower-VRAM behaviour and performance towards 30 FPS in demanding scenes.
+- **Graphics in testing** — Dust is visible again under the lodge kitchen lamps. The latest test build completed five runs without dropping a large texture copy. Checks for square particles and intermittent lighting flicker continue.
+- **Regional support** — Three editions with update 1.03 passed startup and Chapter 1 checks after changes to installation validation.
+- **Pre-Release 2** — Further work covers hair and transparency, low-VRAM testing and performance in demanding scenes. These changes are still in development.
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 20 December 2026. Progress is approximate and subject to change.*
+*Last updated: 22 December 2026. Progress is approximate and subject to change.*
 
 ### Previously in v0.4.1
 

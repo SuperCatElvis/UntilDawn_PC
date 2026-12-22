@@ -4,12 +4,12 @@
 
 v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
 
-**Last updated: 20 December 2026**
+**Last updated: 22 December 2026**
 
-![Estimated overall development progress: 97%, renderer 99%, architecture 99%, release preparation 88%](docs/progress/overview.svg)
+![Estimated overall development progress: 98%, renderer 99%, architecture 99%, release preparation 91%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 19 December</summary>
+<summary>Show progress since 20 December</summary>
 
 ![Overall development progress since the previous published estimate, with lighter segments showing recent increases](docs/progress/overview-changes.svg)
 
@@ -22,15 +22,23 @@ v0.6.0 focuses on completing the permanent native renderer and its supporting ar
 <details>
 <summary>Show recent progress — previous estimates and new gains</summary>
 
-![Detailed milestone estimates and percentage-point increases since 19 December 2026](docs/progress/details-changes.svg)
+![Detailed milestone estimates and percentage-point increases since 20 December 2026](docs/progress/details-changes.svg)
 
-The solid part of each bar represents the previous estimate. The lighter segment represents progress since the last published update on 19 December. The `+` labels are percentage-point increases, not relative percentage growth.
+The solid part of each bar represents the previous estimate. The lighter segment represents progress since the last published update on 20 December. The `+` labels are percentage-point increases, not relative percentage growth.
 
 </details>
 
 **Colour key:** Red = 0–39%; orange = 40–79%; green = 80–100%. Overall progress is always green. Lighter segments in the comparison view indicate increases since the previous update.
 
 ## Latest development progress
+
+### Texture streaming and compatibility (22 December)
+
+- **Textures and lighting** — A 16 MB limit caused two problems during large texture moves. Some copies were skipped entirely, leaving square patches on screen. Others lost data needed for dust in light shafts. After both fixes, all five initial runs finished with zero dropped copies. Dust was visible in both lodge runs. The first close inspection missed the door scene, so the flicker check is still open.
+- **Interface and environments** — Development builds correct the corrupted Cross prompt and missing geometry. Hair, icicles and transparency still need comparisons at matching camera angles.
+- **Installation checks** — The revised validator accepts valid files of different sizes reported in issue #23. CUSA02636, CUSA00194 and CUSA00359 passed startup and Chapter 1 checks with update 1.03.
+- **Performance and hardware** — An earlier experimental build improved Chapter 1 from 19.4 to 24.1 FPS in an idle comparison. The build with both texture fixes still needs its own benchmark. Low-memory allocation changes passed simulated tests. Verification on a physical 4 GB card remains open for issue #30.
+- **Architecture and launcher** — The memory review traced dropped operations and measured delays during loading. The CPU runtime and shader translator reviews remain open. The native launcher prototype displays artwork from the installation and reads settings. Editing and installation support are still in development.
 
 ### Public native renderer and Pre-Release 1.1 hotfix (20 December)
 
@@ -120,12 +128,11 @@ The solid part of each bar represents the previous estimate. The lighter segment
 
 ## Current focus
 
-- Validate and integrate the missing-geometry correction only after representative cave, cable-car, terrain and graphical regression checks pass.
-- Complete RMIR Stage 1 controlled flicker tests and Stage 2 graphics/compute isolation; fix the remaining rendering errors without sacrificing correctness.
-- Correct Cross interaction prompts and investigate dust squares, snow streaks, light shafts and remaining lighting defects.
-- Continue native memory and performance optimisation towards the 30, 45 and 60 FPS milestones; expand cross-chapter testing at each milestone. The longer-term 120 FPS target remains a stretch goal.
-- Investigate low-VRAM behaviour and broaden actual NVIDIA, AMD and Intel hardware validation.
-- Preserve the published Pre-Release 1.1 baseline while preparing Pre-Release 2. Continue scoped native shared-access memory research and final architectural verification; production must have no emulation, PM4 processing or E6 fallback.
+- Check the door, tree and interior lighting in matched scenes. Repeat with minimal capture overhead to catch intermittent faults.
+- Compare hair and transparency across chapters and investigate snow streaks, icicles and cable-car lighting.
+- Benchmark the corrected build against the accepted baseline and the faster experimental build. Profile GPU time by rendering pass and work towards 30, 45 and 60 FPS.
+- Verify low-memory behaviour on real hardware and trace texture uploads whose destination is unknown.
+- Complete the native architecture review. Keep production free of emulation, PM4 processing and E6 fallback.
 
 ## Compatibility and release status
 
@@ -135,21 +142,21 @@ The independent NGF renderer is now publicly available in [v0.6.0 Pre-Release 1.
 
 ## About these estimates
 
-These figures are subjective development estimates, not measured completion percentages, visual accuracy scores or guarantees of release timing. Overall and category estimates are separate judgments, not arithmetic averages. Renderer estimates describe implementation progress rather than visual parity. Experimental progress is included where a working implementation or measurable improvement has been demonstrated, even when integration or validation remains outstanding. The fur estimate reflects successful selected-scene rendering, not all fur assets. Testing progress reflects expanded diagnostic capabilities and targeted validation, not completed cross-chapter testing. P2, P4 and P6 are not formally complete. The comparison views use the previous published estimates from 19 December. The higher release-preparation estimate reflects the public native-renderer pre-release and validated hotfix, not completion of the final release. The modest geometry increase reflects demonstrated candidate progress rather than a shipped fix. Memory architecture estimates remain unchanged pending validation. Gains are expressed in percentage points. Performance and compatibility estimates remain conservative because the game is still slow and the minimum hardware target is unverified.
+These figures are subjective development estimates, not measured completion percentages, visual accuracy scores or guarantees of release timing. Overall and category estimates are separate judgments, not arithmetic averages. Renderer estimates describe implementation progress rather than visual parity. Experimental progress is included where a working implementation or measurable improvement has been demonstrated, even when integration or validation remains outstanding. The fur estimate reflects successful selected-scene rendering, not all fur assets. Testing progress reflects expanded diagnostic capabilities and targeted validation, not completed cross-chapter testing. P2, P4 and P6 are not formally complete. The comparison views show percentage-point changes since 20 December. The overall and release preparation gains reflect regional testing, restored dust and successful texture transfers. Renderer and architecture remain at 99% while scene checks and source reviews continue. Performance and hardware gains reflect experimental results only.
 
 <details>
 <summary>Text version of detailed milestones</summary>
 
 ### Renderer
 
-| Milestone | Estimated progress | Change since 19 December |
+| Milestone | Estimated progress | Change since 20 December |
 |---|---:|---:|
 | Core Renderer | 99% | — |
-| Geometry & Environments | 91% | +1 pp |
-| Textures & Materials | 91% | — |
-| Lighting & Shadows | 95% | — |
+| Geometry & Environments | 91% | — |
+| Textures & Materials | 94% | +3 pp |
+| Lighting & Shadows | 96% | +1 pp |
 | Post-Processing | 95% | — |
-| UI & Subtitles | 95% | — |
+| UI & Subtitles | 97% | +2 pp |
 | Tessellation | 80% | — |
 | Hair & Transparency | 95% | — |
 | Fur Rendering | 85% | — |
@@ -157,7 +164,7 @@ These figures are subjective development estimates, not measured completion perc
 
 ### Architecture
 
-| Milestone | Estimated progress | Change since 19 December |
+| Milestone | Estimated progress | Change since 20 December |
 |---|---:|---:|
 | P0 — Native Functionality | 100% | — |
 | P1a — Shared GPU Memory | 100% | — |
@@ -169,14 +176,14 @@ These figures are subjective development estimates, not measured completion perc
 | P3 — Native Display & Presentation | 98% | — |
 | P4 — Legacy Renderer Removal | 98% | — |
 | P5 — Native CPU Independence | 99% | — |
-| P6 — Final Architectural Verification | 75% | — |
+| P6 — Final Architectural Verification | 77% | +2 pp |
 
 ### Release Preparation
 
-| Milestone | Estimated progress | Change since 19 December |
+| Milestone | Estimated progress | Change since 20 December |
 |---|---:|---:|
-| Performance Optimisation | 60% | — |
-| Gameplay & Stability Testing | 88% | +5 pp |
-| Hardware Compatibility | 40% | — |
+| Performance Optimisation | 63% | +3 pp |
+| Gameplay & Stability Testing | 91% | +3 pp |
+| Hardware Compatibility | 43% | +3 pp |
 
 </details>
