@@ -4,12 +4,12 @@
 
 v0.6.0 focuses on completing the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. This transition better aligns with the project's original goals while aiming to improve graphical accuracy, performance and stability.
 
-**Last updated: 22 December 2026**
+**Last updated: 25 December 2026**
 
-![Estimated overall development progress: 98%, renderer 99%, architecture 99%, release preparation 91%](docs/progress/overview.svg)
+![Estimated overall development progress: 98%, renderer 99%, architecture 99%, release preparation 93%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 20 December</summary>
+<summary>Show progress since 22 December</summary>
 
 ![Overall development progress since the previous published estimate, with lighter segments showing recent increases](docs/progress/overview-changes.svg)
 
@@ -22,15 +22,25 @@ v0.6.0 focuses on completing the permanent native renderer and its supporting ar
 <details>
 <summary>Show recent progress — previous estimates and new gains</summary>
 
-![Detailed milestone estimates and percentage-point increases since 20 December 2026](docs/progress/details-changes.svg)
+![Detailed milestone estimates and percentage-point increases since 22 December 2026](docs/progress/details-changes.svg)
 
-The solid part of each bar represents the previous estimate. The lighter segment represents progress since the last published update on 20 December. The `+` labels are percentage-point increases, not relative percentage growth.
+The solid part of each bar represents the previous estimate. The lighter segment represents progress since the last published update on 22 December. The `+` labels are percentage-point increases, not relative percentage growth.
 
 </details>
 
 **Colour key:** Red = 0–39%; orange = 40–79%; green = 80–100%. Overall progress is always green. Lighter segments in the comparison view indicate increases since the previous update.
 
 ## Latest development progress
+
+### Graphics and testing (25 December)
+
+- **Terrain and streaming** — Test builds restored missing ground in Chapter 1 and at the Sanatorium. Three Chapter 1 walks completed without the black frames caused by stretched foliage.
+- **Hair and lighting** — Sam’s hair stayed lit in three prologue tests. Displaced strands, character outlines and intermittent shadows remain under investigation.
+- **Pre-Release 2** — Work continues on graphics, stability and replacing the renderer’s read mirror (RMIR). The new memory system still needs GPU verification and testing across chapters.
+- **Regression testing** — The build checker flags changes that touch previous fixes. Movement tests now cover texture streaming during gameplay.
+- **Performance** — Individual experimental runs reached 28.5 FPS at the Sanatorium and 29.9 FPS in Beth’s scene. Sustained 30 FPS remains a Pre-Release 3 goal.
+
+These estimates include experimental work. The changes above are still being tested and are not part of Pre-Release 1.1.
 
 ### Texture streaming and compatibility (22 December)
 

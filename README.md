@@ -23,7 +23,7 @@ This is an unofficial fan project and is not affiliated with Sony Interactive En
 
 **[Download the latest pre-release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix)** | **[Download the latest stable release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/latest)**
 
-**Current pre-release: [v0.6.0 Pre-Release 1.1 (Hotfix)](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix)** — Release date: 20 December 2026 (experimental, native renderer)
+**Current pre-release: [v0.6.0 Pre-Release 1.1 (Hotfix)](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix)** — Release date: 22 December 2026 (experimental, native renderer)
 
 **Current stable release: [v0.5.0](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.0)** — Release date: 25 November 2026 (temporary E6 renderer)
 
@@ -58,12 +58,12 @@ See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` 
 
 v0.6.0 completes the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. Pre-Release 1 is the first public build of it.
 
-![Estimated v0.6.0 development progress: overall 98%, renderer 99%, architecture 99%, release preparation 91%](docs/progress/overview.svg)
+![Estimated v0.6.0 development progress: overall 98%, renderer 99%, architecture 99%, release preparation 93%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 20 December</summary>
+<summary>Show progress since 22 December</summary>
 
-![Progress since the last update: overall +1, renderer unchanged, architecture unchanged, release preparation +3 percentage points](docs/progress/overview-changes.svg)
+![Progress since the last update: overall unchanged, renderer unchanged, architecture unchanged, release preparation +2 percentage points](docs/progress/overview-changes.svg)
 
 Lighter segments show increases since the previous published estimate. The `+` labels are percentage-point gains.
 
@@ -71,13 +71,13 @@ Lighter segments show increases since the previous published estimate. The `+` l
 
 **Latest progress:**
 - **Pre-Release 1.1 published:** fixes two developer checks that could close the game, including the first-launch brightness-screen crash (issue #30). Existing saves, settings and shader cache are preserved.
-- **Graphics in testing** — Dust is visible again under the lodge kitchen lamps. The latest test build completed five runs without dropping a large texture copy. Checks for square particles and intermittent lighting flicker continue.
-- **Regional support** — Three editions with update 1.03 passed startup and Chapter 1 checks after changes to installation validation.
-- **Pre-Release 2** — Further work covers hair and transparency, low-VRAM testing and performance in demanding scenes. These changes are still in development.
+- **Terrain and streaming** — Test builds restored missing ground in Chapter 1 and at the Sanatorium. Three Chapter 1 walks completed without the black frames caused by stretched foliage.
+- **Hair and lighting** — Sam’s hair stayed lit in three prologue tests. Displaced strands, character outlines and intermittent shadows remain under investigation.
+- **Pre-Release 2** — Work continues on graphics, stability and replacing the renderer’s read mirror (RMIR). The new memory system still needs GPU verification and testing across chapters.
 
 [View detailed development progress](PROGRESS.md)
 
-*Last updated: 22 December 2026. Progress is approximate and subject to change.*
+*Last updated: 25 December 2026. Estimates include experimental work and do not measure release readiness.*
 
 ### Previously in v0.4.1
 
