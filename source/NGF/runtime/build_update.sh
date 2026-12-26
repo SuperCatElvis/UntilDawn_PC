@@ -6,7 +6,7 @@
 # Linux test build of the same logic: cc -O1 -o ud_update_posix source/runtime/ud_update_posix.c (tests/update/).
 set -e
 cd "$(dirname "$0")"
-B=${UD_BUILD_DIR:-../../build}; mkdir -p "$B/obj"; B=$(cd "$B" && pwd); O=$B/obj
+B=${UD_BUILD_DIR:-../../build}; mkdir -p "$B/obj"; B=$(cd "$B" && { pwd -W 2>/dev/null || pwd; }); O=$B/obj
 TS=${UD_LINK_TIMESTAMP:+/timestamp:$UD_LINK_TIMESTAMP}
 V=$(sed -n 's/^#define UD_VERSION "\([^"]*\)".*/\1/p' e3_platform.h)
 clang --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-builtin -mno-stack-arg-probe -fno-stack-protector -Wall -Wno-unused-function \
