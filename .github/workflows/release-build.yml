@@ -50,7 +50,7 @@ jobs:
           mkdir -p build
           curl -sSfL -o "$RUNNER_TEMP/v050.zip" "$ICON_ZIP_URL"
           echo "$ICON_ZIP_SHA256 *$(cygpath -u "$RUNNER_TEMP")/v050.zip" | sha256sum -c -
-          unzip -p "$RUNNER_TEMP/v050.zip" UntilDawn_0.5.0/UntilDawn.exe > "$RUNNER_TEMP/UntilDawn-0.5.0.exe"
+          7z e -so "$RUNNER_TEMP/v050.zip" "UntilDawn_0.5.0/UntilDawn.exe" > "$RUNNER_TEMP/UntilDawn-0.5.0.exe"
           python source/tools/extract_icon.py "$RUNNER_TEMP/UntilDawn-0.5.0.exe" build/untildawn.ico
           echo "$ICON_SHA256 *build/untildawn.ico" | sha256sum -c -
 
