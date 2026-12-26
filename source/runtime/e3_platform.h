@@ -8,7 +8,7 @@ typedef signed char i8;
 typedef int i32;
 typedef long long i64;
 #define SYSV __attribute__((sysv_abi))
-#define UD_VERSION "0.5.0"   /* the release this program is (log, file properties, compatibility test) */
+#define UD_VERSION "0.5.1"   /* the release this program is (log, file properties, compatibility test) */
 /* w28_int: build kind. 1 = a development build (not a release): the updater never checks for, installs over or restores
    such a program (ud_update_main.h, ud_update_hook). A release sets 0 and a plain version number. UD_BUILD_KIND_MARK is
    stored in the program file and searched for by ud_update.exe. */

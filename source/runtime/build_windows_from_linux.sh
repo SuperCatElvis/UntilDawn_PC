@@ -11,7 +11,7 @@
 # UD_LINK_TIMESTAMP=<value> (the PE link timestamp); with the same compiler version the output is then identical.
 set -e
 cd "$(dirname "$0")"
-B=${UD_BUILD_DIR:-../../build}; mkdir -p "$B/obj"; B=$(cd "$B" && pwd); O=$B/obj
+B=${UD_BUILD_DIR:-../../build}; mkdir -p "$B/obj"; B=$(cd "$B" && { pwd -W 2>/dev/null || pwd; }); O=$B/obj
 # w38_rel: UD_EMBED_UPDATER=1 - ud_update.exe (build_update.sh, run first into the same build folder) is stored inside
 # UntilDawn.exe and written to Cache\updater\ud_update.exe when an update check runs; the release ships no separate updater.
 EMB=; if [ -n "$UD_EMBED_UPDATER" ]; then [ -f "$B/ud_update.exe" ] || { echo "UD_EMBED_UPDATER: run build_update.sh first"; exit 1; }
@@ -32,7 +32,7 @@ LIBS="$O/kernel32.lib $O/msvcrt.lib $O/user32.lib $O/gdi32.lib $O/winmm.lib"
 lld-link $TS /subsystem:console /entry:entry /nodefaultlib /stack:0x400000 /map:$B/e6_loader.map $O/e6_loader.obj $O/gcn2spv.obj $UDR_OBJS $LIBS /out:$B/e6_loader.exe
 # The player-facing program: the same code as a Windows-subsystem executable (no console window). Started without
 # arguments it reads Config\settings.ini, checks the Game folder and starts the game (ud_launch.c).
-ICO=; [ -f untildawn.ico ] && ICO=$(pwd)/untildawn.ico; [ -f $B/untildawn.ico ] && ICO=$B/untildawn.ico
+ICO=; [ -f untildawn.ico ] && ICO=$({ pwd -W 2>/dev/null || pwd; })/untildawn.ico; [ -f $B/untildawn.ico ] && ICO=$B/untildawn.ico
 if [ -n "$ICO" ]; then sed "s#\"untildawn.ico\"#\"$ICO\"#" untildawn.rc > $O/untildawn.rc; llvm-rc /fo $O/untildawn.res $O/untildawn.rc; RES=$O/untildawn.res
 else grep -v '^1 ICON' untildawn.rc > $O/untildawn.rc; llvm-rc /fo $O/untildawn.res $O/untildawn.rc; RES=$O/untildawn.res
      echo "no untildawn.ico: UntilDawn.exe with version information and no embedded icon (w38_rel: the window icon comes from the player's own icon0.png at run time)"; fi

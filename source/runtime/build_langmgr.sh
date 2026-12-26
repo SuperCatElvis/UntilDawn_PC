@@ -3,7 +3,7 @@
 #   sh source/runtime/build_langmgr.sh   -> build/UDLanguageImporter.exe
 set -e
 cd "$(dirname "$0")"
-B=${UD_BUILD_DIR:-../../build}; mkdir -p "$B/obj"; B=$(cd "$B" && pwd); O=$B/obj
+B=${UD_BUILD_DIR:-../../build}; mkdir -p "$B/obj"; B=$(cd "$B" && { pwd -W 2>/dev/null || pwd; }); O=$B/obj
 TS=${UD_LINK_TIMESTAMP:+/timestamp:$UD_LINK_TIMESTAMP}
 CF="-Ivk --target=x86_64-pc-windows-msvc -O1 -ffreestanding -fno-builtin -mno-stack-arg-probe -fno-stack-protector -Wno-unused-function"
 clang $CF -c ud_langmgr.c -o $O/ud_langmgr.obj

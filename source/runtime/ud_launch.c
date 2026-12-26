@@ -582,6 +582,13 @@ static int ud_validate(const char *dir, UdMsg *msg) {
             um(msg, ".\n\nThis program changes the game's own code at fixed places, so it only runs the exact 01.03 program. Found:\n    title ");
             um(msg, id[0] ? id : "?"); um(msg, ", version "); um(msg, ver[0] ? ver : "?"); um(msg, "\n    SHA-256 "); um(msg, h);
             um(msg, "\n    code fingerprint "); um(msg, code);
+            { u8 mg_[4] = {0, 0, 0, 0}; void *ff_ = hf_open_rb(p); if (ff_) { hf_read(ff_, mg_, 4); hf_close(ff_); }   /* v0.5.1 (issue #23): tell a still-signed console executable from a different build */
+              um(msg, "\n    size "); um_d(msg, esz);
+              if (mg_[0] == 0x7F && mg_[1] == 'E' && mg_[2] == 'L' && mg_[3] == 'F')
+                  um(msg, "\n\nThis eboot.bin is a plain ELF program (as some console dump tools write it). The supported 01.03 eboot.bin is in the PS4 SELF "
+                          "form that PKG extraction produces (41,400,250 bytes); please report the lines above so this form can be checked.");
+              else if (mg_[0] == 0x4F && mg_[1] == 0x15 && mg_[2] == 0x3D && mg_[3] == 0x1D && (u64)esz != UD_EBOOT_SIZE)
+                  um(msg, "\n\nThis eboot.bin is a PS4 SELF program of a different size than the supported 01.03 build (41,400,250 bytes)."); }
             um(msg, "\n\nThe file may be damaged, from another version, or modified (speed patches and other mods replace this file). "
                     "If this is an unmodified 01.03 dump of another regional edition, please report the lines above.");
         }
@@ -615,6 +622,8 @@ static int ud_validate(const char *dir, UdMsg *msg) {
             path_join(p, dir, F[i].path); nfiles++;
             i64 sz = plat_file_size(p);
             if (sz == (i64)F[i].size) continue;
+            { const char *q_ = F[i].path, *m_ = "sce_sys/"; while (*m_ && *q_ == *m_) { q_++; m_++; }
+              if (!*m_ && sz >= 0) continue; }   /* v0.5.1 (issue #23): sce_sys metadata (param.sfo ...) differs in size between dump / extraction tools; param.sfo is validated by its content above (TITLE_ID + APP_VER of the eboot's edition); only its presence is required here */
             if (sz < 0) nmiss++; else nbad++;
             if (nmiss + nbad <= 8) { um(&list, "    "); um(&list, F[i].path); um(&list, sz < 0 ? "  (missing)\n" : "  (wrong size)\n"); }
         }

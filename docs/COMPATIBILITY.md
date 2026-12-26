@@ -1,4 +1,4 @@
-Until Dawn PC Recompilation - game editions (v0.5.0)
+Until Dawn PC Recompilation - game editions (v0.5.1)
 =====================================================
 
 You need your own copy of Until Dawn (2015) for PS4, extracted, with update 01.03 applied. No game files are

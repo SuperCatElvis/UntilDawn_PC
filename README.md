@@ -11,7 +11,7 @@ The game is playable from start to finish, although development is still ongoing
 > **This is still a work-in-progress.** Expect occasional crashes, graphical issues, frame-rate drops and shader compilation stutters. Some demanding scenes still run below 30 FPS. Improvements to stability, performance and compatibility are ongoing.
 
 > [!IMPORTANT]
-> **You must provide your own legally obtained copy of Until Dawn (2015) for PlayStation 4 — CUSA02636 or CUSA00194 (Europe) — with update 1.03 applied.** Other editions: see `COMPATIBILITY.txt`.
+> **You must provide your own legally obtained copy of Until Dawn (2015) for PlayStation 4 — CUSA02636 or CUSA00194 (Europe) — with update 1.03 applied.** CUSA00359 (Americas) is experimental. Other editions: see `COMPATIBILITY.txt`.
 >
 > No original game files are included with this project.
 
@@ -23,11 +23,16 @@ This is an unofficial fan project and is not affiliated with Sony Interactive En
 
 **[Download the latest release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/latest)**
 
-**Current version: [v0.5.0](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.0)** — Release date: (to be filled in on release)
+**Current version: [v0.5.1](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.1)** — Release date: (to be filled in on release)
 
-Download `UntilDawn_PC_v0.5.0.zip` from the release's Assets section.
+Download `UntilDawn_v0.5.1.zip` from the release's Assets section.
 
 The download includes the program, shader list, Language Importer, updater, compatibility tester and documentation. Game files are not included.
+
+### What's new in v0.5.1
+
+Installation fixes only (start-up file check, clearer `eboot.bin` message); see the
+[v0.5.1 changelog](docs/releases/v0.5.1.md).
 
 ### What's new in v0.5.0
 
@@ -185,7 +190,7 @@ If you have different hardware, please consider submitting a [compatibility repo
 
 ### 1. Download the program
 
-Download `UntilDawn_PC_v0.5.0.zip` from the [Releases page](https://github.com/SuperCatElvis/UntilDawn_PC/releases).
+Download `UntilDawn_v0.5.1.zip` from the [Releases page](https://github.com/SuperCatElvis/UntilDawn_PC/releases).
 
 Extract the ZIP into a folder of your choice, such as:
 

@@ -9,7 +9,7 @@
  */
 typedef unsigned char u8; typedef unsigned short u16; typedef unsigned int u32; typedef unsigned long long u64; typedef long long i64;
 #ifndef UD_VERSION
-#define UD_VERSION "0.5.0"
+#define UD_VERSION "0.5.1"
 #endif
 #define WINAPI __attribute__((ms_abi))
 #define IMP __declspec(dllimport)

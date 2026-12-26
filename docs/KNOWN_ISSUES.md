@@ -1,4 +1,4 @@
-# Known issues — v0.5.0
+# Known issues — v0.5.1
 
 [← Back to README](../README.md)
 
@@ -73,6 +73,10 @@ GPUs, and the flickering menus may remain. Things to try:
 3. `present_mode = fifo` in `Config\settings.ini`.
 
 Please report what happened, with `Logs\UntilDawn.log`.
+
+## New in v0.5.1
+
+- Installation fixes only; see `CHANGELOG_v0.5.1.md`. Everything listed for v0.5.0 still applies.
 
 ## New in v0.5.0
 
@@ -363,6 +367,6 @@ Please run the [compatibility tester](COMPATIBILITY_TESTING.md) on AMD and Intel
 
 ## Game version and features
 
-- Supported: **CUSA02636 or CUSA00194 with the 01.03 update** (v0.5.0; see `COMPATIBILITY.txt`). Other versions and modified program files are refused at startup.
+- Supported: **CUSA02636 or CUSA00194 with the 01.03 update**; CUSA00359 is experimental (v0.5.1; see `COMPATIBILITY.txt`). Other versions and modified program files are refused at startup.
 - Online and PlayStation Network features are unavailable; the game reports the network as disconnected.
 - Trophy unlocks are recorded locally in `savedata\` and the log, but there are currently no on-screen trophy notifications.
