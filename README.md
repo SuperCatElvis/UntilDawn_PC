@@ -25,34 +25,17 @@ This is an unofficial fan project and is not affiliated with Sony Interactive En
 
 **Current pre-release: [v0.6.0 Pre-Release 1.1 (Hotfix)](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix)** — Release date: 22 December 2026 (experimental, native renderer)
 
-**Current stable release: [v0.5.0](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.0)** — Release date: 25 November 2026 (temporary E6 renderer)
+**Current stable release: [v0.5.1](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.1)** — Release date: 26 December 2026 (temporary E6 renderer)
 
-Download `UntilDawn_PR1_Hotfix_v0.6.0.zip` (or `UntilDawn_PC_v0.5.0.zip` for the stable release) from the release's Assets section.
+### What's new in v0.5.1
 
-The v0.6.0 download includes the program (with its built-in updater), the shader seed (lists and checksums only, no game data), Language Importer, compatibility tester and documentation. Game files are not included.
+- Improved regional game compatibility.
+- Fixed incorrect file-size validation for `param.sfo` and other `sce_sys` metadata.
+- Improved error messages for unsupported game executables.
+- Updated installation and compatibility documentation.
+- Introduced automated Windows builds through GitHub Actions.
 
-### What's new in v0.6.0 Pre-Release 1.1 (Hotfix)
-
-- **Native renderer (NGF):** In development since October 2026, NGF completely replaces the temporary E6 graphics backend and its supporting architecture with the project's own fully native Vulkan rendering system.
-- **Fixed issue #30:** The game could unexpectedly close after approximately 50 seconds on the first-launch Brightness Adjustment screen.
-- **Fixed:** A developer-only memory consistency check could unnecessarily close the game during normal gameplay.
-- **Existing shader cache, saves and settings are preserved.**
-
-Existing Pre-Release 1 users can install the hotfix by replacing `UntilDawn.exe`. Pre-release updates must be downloaded manually, as they are not distributed through the automatic updater.
-
-See the [Pre-Release 1.1 release notes](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix).
-
-### Previously in v0.5.0
-
-- **Automatic updater** built into `UntilDawn.exe` (on by default; `update_check = 0` turns it off).
-- **CUSA00194 (Europe 1) supported** as well as CUSA02636, with update 1.03. CUSA00359 (Americas) is experimental.
-- **More languages:** the new **Language Importer** (`UDLanguageImporter.exe`) adds the languages of a second PS4 edition you own, and `Config\settings.ini` lists all 20 languages with their codes. Changing language is one line: `language = french` (or `fr`).
-- **Cleaner sound:** no more crackling and spikes (mostly heard at 4K); a limiter prevents clipping.
-- **Fixed:** Dr Hill's book pages, motion-control drift in "Don't Move" moments, thin bright lines above 1080p, the "TlsAlloc" start-up stop (issue #9), a rare cloth crash in Chapter 5.
-- **New settings:** `depth_of_field` (turns depth of field, bokeh and motion blur off) and `cpu_compat` (older processors).
-- **Less memory** handed to the graphics driver on PCs where it is tight, and fewer texture reloads on graphics cards under 12 GB.
-
-See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` in the download).
+Development continues on v0.6.0 and the fully native NGF renderer.
 
 ### v0.6.0 — Development Progress
 
@@ -78,6 +61,18 @@ Lighter segments show increases since the previous published estimate. The `+` l
 [View detailed development progress](PROGRESS.md)
 
 *Last updated: 25 December 2026. Estimates include experimental work and do not measure release readiness.*
+
+### Previously in v0.5.0
+
+- **Automatic updater** built into `UntilDawn.exe` (on by default; `update_check = 0` turns it off).
+- **CUSA00194 (Europe 1) supported** as well as CUSA02636, with update 1.03. CUSA00359 (Americas) is experimental.
+- **More languages:** the new **Language Importer** (`UDLanguageImporter.exe`) adds the languages of a second PS4 edition you own, and `Config\settings.ini` lists all 20 languages with their codes. Changing language is one line: `language = french` (or `fr`).
+- **Cleaner sound:** no more crackling and spikes (mostly heard at 4K); a limiter prevents clipping.
+- **Fixed:** Dr Hill's book pages, motion-control drift in "Don't Move" moments, thin bright lines above 1080p, the "TlsAlloc" start-up stop (issue #9), a rare cloth crash in Chapter 5.
+- **New settings:** `depth_of_field` (turns depth of field, bokeh and motion blur off) and `cpu_compat` (older processors).
+- **Less memory** handed to the graphics driver on PCs where it is tight, and fewer texture reloads on graphics cards under 12 GB.
+
+See the [v0.5.0 changelog](docs/releases/v0.5.0.md) (also `CHANGELOG_v0.5.0.md` in the download).
 
 ### Previously in v0.4.1
 
