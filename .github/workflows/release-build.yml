@@ -1,0 +1,91 @@
+# Builds the release from source on a fresh GitHub-hosted Windows runner. Started by hand only; it publishes nothing:
+# the ZIP and checksums are a workflow artifact that the maintainer downloads, scans and uploads himself.
+name: Release build (Windows)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  # v0.5.1 keeps v0.5.0's program icon; it is taken from the published v0.5.0 download, not stored in this repository
+  ICON_ZIP_URL: "https://github.com/SuperCatElvis/UntilDawn_PC/releases/download/v0.5.0/UntilDawn_v0.5.0.zip"
+  ICON_ZIP_SHA256: "92e8bdb3ddd64dd8db66f1f79809ec6730e989d6e048e9704b45a86596acc566"
+  ICON_SHA256: "826a6dc6223ea0fd835571bf5761d2d95a40957c4827748d791fee8c4cc2d388"
+  LLVM_VERSION: "18.1.8"
+  LLVM_SHA256: "22c5907db053026cc2a8ff96d21c0f642a90d24d66c23c6d28ee7b1d572b82e8"
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 45
+    steps:
+      - name: Keep the sources' own line endings (the shell scripts need LF)
+        shell: bash
+        run: git config --global core.autocrlf false && git config --global core.eol lf
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c   # v4.9.1
+        with:
+          python-version: "3.12"
+
+      - name: Official LLVM, checked against its SHA-256
+        shell: bash
+        run: |
+          set -eu
+          f="clang+llvm-${LLVM_VERSION}-x86_64-pc-windows-msvc"
+          cd "$RUNNER_TEMP"
+          curl -sSfL -o llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/$f.tar.xz"
+          echo "${LLVM_SHA256}  llvm.tar.xz" | sha256sum -c -
+          7z x -so llvm.tar.xz | 7z x -si -ttar > /dev/null
+          echo "$(cygpath -w "$RUNNER_TEMP/$f/bin")" >> "$GITHUB_PATH"
+
+      - name: Program icon from the published v0.5.0 release
+        shell: bash
+        run: |
+          set -eu
+          mkdir -p build
+          curl -sSfL -o "$RUNNER_TEMP/v050.zip" "$ICON_ZIP_URL"
+          echo "$ICON_ZIP_SHA256 *$(cygpath -u "$RUNNER_TEMP")/v050.zip" | sha256sum -c -
+          unzip -p "$RUNNER_TEMP/v050.zip" UntilDawn_0.5.0/UntilDawn.exe > "$RUNNER_TEMP/UntilDawn-0.5.0.exe"
+          python source/tools/extract_icon.py "$RUNNER_TEMP/UntilDawn-0.5.0.exe" build/untildawn.ico
+          echo "$ICON_SHA256 *build/untildawn.ico" | sha256sum -c -
+
+      - name: Build
+        shell: bash
+        env:
+          TZ: UTC
+          MSYS_NO_PATHCONV: "1"
+          MSYS2_ARG_CONV_EXCL: "*"
+        run: |
+          set -eu
+          # python3 for the build scripts
+          mkdir -p "$RUNNER_TEMP/shim"
+          printf '#!/bin/sh\nexec python "$@"\n' > "$RUNNER_TEMP/shim/python3"
+          chmod +x "$RUNNER_TEMP/shim/python3"
+          export PATH="$RUNNER_TEMP/shim:$PATH"
+          clang --version
+          # the build date and PE timestamp are the commit's, so a rebuild of the same commit gives the same bytes
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          export UD_LINK_TIMESTAMP="$SOURCE_DATE_EPOCH"
+          export UD_BUILD_DIR="$(cygpath -m "$GITHUB_WORKSPACE")/build"
+          sh source/runtime/build_update.sh
+          UD_EMBED_UPDATER=1 UD_NO_NATIVE=1 sh source/runtime/build_windows_from_linux.sh
+          sh source/runtime/build_compat.sh
+          sh source/runtime/build_langscan.sh
+          sh source/runtime/build_langmgr.sh
+          V="$(sed -n 's/^#define UD_VERSION "\([^"]*\)".*/\1/p' source/runtime/e3_platform.h)"
+          python source/tools/package_full.py "$V" "$UD_BUILD_DIR" dist
+          cat dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
+        with:
+          name: UntilDawn_PC-release
+          path: |
+            dist/*.zip
+            dist/*.sha256.txt
+            dist/SHA256SUMS.txt
+          if-no-files-found: error
