@@ -69,7 +69,7 @@ enum { UDR_IMG_2D = 0, UDR_IMG_3D = 1, UDR_IMG_CUBE = 2 };
 enum { UDR_USE_SAMPLED = 1, UDR_USE_STORAGE = 2, UDR_USE_COLOR = 4, UDR_USE_DEPTH = 8, UDR_USE_TRANSFER = 16 };
 typedef struct { UdrId id; udr_u32 type, format, width, height, depth_or_layers, mips, usage; } UdrImageCreate;
 
-enum { UDR_BUF_STORAGE = 1, UDR_BUF_UNIFORM = 2, UDR_BUF_INDEX = 4, UDR_BUF_TRANSFER = 8 };
+enum { UDR_BUF_STORAGE = 1, UDR_BUF_UNIFORM = 2, UDR_BUF_INDEX = 4, UDR_BUF_TRANSFER = 8, UDR_BUF_SYSPREF = 16 };   /* n295: SYSPREF = system memory preferred (low-VRAM profile, dev) */
 typedef struct { UdrId id; udr_u32 usage; udr_u64 size; } UdrBufferCreate;
 typedef struct { UdrId id; udr_u32 tok; } UdrBufferAdopt;   /* w47 HOSTIMPORT (UDR_CFG_HOSTIMPORT, dev, OFF): id names the game-memory buffer udr_host_import made (tok) */
 

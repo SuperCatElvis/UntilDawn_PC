@@ -426,6 +426,7 @@ static u64 nsh_ty_vsig(const NgfSh *h) { return nsh_m(0x54595653ull, (u64)h->vs_
 static u64 nsh_ty_pre(const NgfSh *h, u64 base, u64 code_hash, u32 early) {
     u64 x = nsh_m(nsh_m(nsh_m(base ^ 0x5053, code_hash), nsh_m(0x54595053ull, (u64)h->ps_nvgpr | (u64)h->ps_nuser << 24)), nsh_m((u64)h->ps_interp, early));
     u32 n = h->psin_n > NSH_PS_MAXIN ? NSH_PS_MAXIN : h->psin_n; x = nsh_m(x, n); x = nsh_hb(x, h->psin_loc, n); x = nsh_hb(x, h->psin_fl, n);
+    if (h->ps_cbsl) x = nsh_m(x, 0x4342534Cull | (u64)h->ps_cbsl << 32);   /* n635: a variant of its own */
     return nsh_m(x, NSH_SHAPE_POLICY | 0x5701);
 }
 static void nsh_req_ty(NshReq *q, const NgfSh *h, u32 stage) {   /* R1-b: the typed stage inputs of a translation request */
@@ -637,15 +638,18 @@ static void nsh_index_save(void) {   /* temp + rename; the index only lists what
 static int nsh_pc_header_ok(const void *data, u64 n, const UdrDeviceIds *id) { (void)id; return udr_pcache_header_ok(g_nsh_dev, data, n); }   /* id = udr_device_ids(g_nsh_dev) */
 enum { NSH_PC_MAGIC = 0x4350474E };   /* "NGPC" (N60) */
 static u64 g_nsh_pc_wrap_bad;   /* driver pipeline-cache files rejected by the NGF wrapper (old format / damaged) */
+void udr_set_ir_pcache(UdrCtx *c, void *pc);   /* udr_vk.c (n652) */
+static u64 g_nsh_pc_last_n; static volatile u32 g_nsh_pc_busy;
 static void nsh_pc_save(void) {
     if (!g_nsh_pcache || !g_nsh_dev) return;
-    u64 n = udr_pcache_data(g_nsh_dev, g_nsh_pcache, 0, 0); if (!n) return;
-    void *b = malloc(n); if (!b) return;
+    while (__atomic_exchange_n(&g_nsh_pc_busy, 1, __ATOMIC_ACQUIRE)) plat_sleep_ms(5);   /* the periodic save and the exit save share the temp file */
+    u64 n = udr_pcache_data(g_nsh_dev, g_nsh_pcache, 0, 0); if (!n) { __atomic_store_n(&g_nsh_pc_busy, 0, __ATOMIC_RELEASE); return; }
+    void *b = malloc(n); if (!b) { __atomic_store_n(&g_nsh_pc_busy, 0, __ATOMIC_RELEASE); return; }
     u64 got = udr_pcache_data(g_nsh_dev, g_nsh_pcache, b, n);
     /* N60: NGF wrapper {magic, version, size, checksum} before the driver's blob, so a damaged file is rejected before the driver sees it */
     u64 hw[3]; hw[0] = (u64)NSH_PC_MAGIC | (u64)1 << 32; hw[1] = got; hw[2] = nsh_hb(0x5043ull, b, got);
-    if (got >= 32 && nsh_file_write2(g_nsh_pc_path, hw, sizeof hw, b, got)) { g_nsh_pk_cache_saved_bytes = got; g_nsh_pc_saves++; }
-    free(b);
+    if (got >= 32 && nsh_file_write2(g_nsh_pc_path, hw, sizeof hw, b, got)) { g_nsh_pk_cache_saved_bytes = got; g_nsh_pc_saves++; g_nsh_pc_last_n = got; }
+    free(b); __atomic_store_n(&g_nsh_pc_busy, 0, __ATOMIC_RELEASE);
 }
 
 /* ---------------------------------------------------------------------------------------------- SP-1 shader & pipeline preparation (--ngf-prepare, dev, default off; NGF_C3_SHADERPREP.md s9)
@@ -749,13 +753,71 @@ static WINAPI u32 nsh_prep_thread(void *arg) {
         if (ph == 1) { if (i >= g_nsh_pq_nv) break; nsh_prep_var(i); } else { if (i >= g_nsh_mf_n) break; nsh_prep_pipe(i); } }
     return 0;
 }
+static u64 nsh_lz4(const u8 *s, u64 n, u8 *d, u64 dn); static u8 *nsh_fl_core(const u8 *d, u64 n, u64 *outlen);
+#include "ngf_prepui.c"
 static void nsh_prep_phase(int ph, u32 nt) {
     void *th[64]; u32 k = 0; g_nsh_pq_i = 0;
     for (u32 i = 0; i < nt && i < 64; i++) { void *h = CreateThread(0, 1u << 20, (void *)nsh_prep_thread, (void *)(i64)ph, 0, 0); if (h) th[k++] = h; }
     if (!k) nsh_prep_thread((void *)(i64)ph);
-    for (u32 i = 0; i < k; i++) { WaitForSingleObject(th[i], 0xFFFFFFFFu); CloseHandle(th[i]); }
+    for (u32 i = 0; i < k; i++) { while (WaitForSingleObject(th[i], 100) == 0x102) nui_tick(ph == 1 ? "LOADING SHADERS" : "BUILDING PIPELINES", g_nsh_pq_i, ph == 1 ? g_nsh_pq_nv : g_nsh_mf_n, ph == 1 ? 0 : g_nsh_ppc[5]); CloseHandle(th[i]); }
 }
 static void nsh_rc_load(void); static void nsh_inv_run(u32 nt); static void nsh_seed_rc(void); static void nsh_rc_save(void); static void nsh_fl_run(u32 nt, const u64 *vk, const u8 *vst, u32 nv); static u64 g_nsh_flc[24], g_nsh_vr[5];   /* SP-1 first launch (after the disk cache code) */
+/* REGRESSION GUARD PERF-IRPREP (n661): the records of compute / tessellation / geometry pipelines (udr_vk.c) kept in the cache folder
+   (ngf_irpipes.bin), merged with the seed's, built during preparation on all workers. File: u64 magic, then {u64 checksum, record} back to
+   back; a record with a wrong checksum or an impossible length is left out (it is made again when the game asks for it). A record holds its own
+   SPIR-V: neither the graphics preparation nor the fetch-shader work is involved. */
+void udr_set_ir_record(void (*cb)(const void *, u64)); int udr_ir_build(UdrCtx *c, const void *rec, u64 n);
+#define NSH_IR_FILE 0x3250524946474E55ull
+enum { NSH_IR_MAX = 8192 };
+static u8 *g_nsh_ir; static u64 g_nsh_ir_n, g_nsh_ir_cap, g_nsh_ir_off[NSH_IR_MAX], g_nsh_ir_key[NSH_IR_MAX]; static u32 g_nsh_ir_cnt;
+static u64 g_nsh_ir_com; static u32 g_nsh_ir_cut;
+static volatile u32 g_nsh_ir_next, g_nsh_ir_done, g_nsh_ir_ok, g_nsh_ir_bad; static volatile int g_nsh_ir_dirty; static volatile long g_nsh_ir_lk;
+static void nsh_ir_add(const void *rec, u64 n) {
+    u64 key = nsh_hb(0x4952ull, (const u8 *)rec, n);
+    while (__atomic_exchange_n(&g_nsh_ir_lk, 1, __ATOMIC_ACQUIRE)) plat_sleep_ms(1);
+    u32 i = 0; while (i < g_nsh_ir_cnt && g_nsh_ir_key[i] != key) i++;
+    u64 need = g_nsh_ir_n + 8 + n;
+    if (i == g_nsh_ir_cnt && i < NSH_IR_MAX && need <= g_nsh_ir_cap) {
+        while (g_nsh_ir_com < need && VirtualAlloc(g_nsh_ir + g_nsh_ir_com, 8u << 20, 0x1000 /* commit */, 4)) g_nsh_ir_com += 8u << 20;
+        if (g_nsh_ir_com < need) need = 0; } else need = 0;
+    if (need) { mem_copy(g_nsh_ir + g_nsh_ir_n, &key, 8); mem_copy(g_nsh_ir + g_nsh_ir_n + 8, rec, n); g_nsh_ir_off[i] = g_nsh_ir_n + 8; g_nsh_ir_key[i] = key; g_nsh_ir_n += 8 + n; g_nsh_ir_cnt++; g_nsh_ir_dirty = 1; }
+    __atomic_store_n(&g_nsh_ir_lk, 0, __ATOMIC_RELEASE);
+}
+static void nsh_ir_load(const char *dir) {
+    if (!dir[0]) return;
+    char p[NSH_PATH + 40]; Sb s = {p, 0, sizeof p}; sb_s(&s, dir); sb_s(&s, "/ngf_irpipes.bin"); p[s.n] = 0;
+    u64 n = 0; u8 *f = (u8 *)plat_read_file(p, &n); if (!f) return;
+    if (n >= 8 && *(const u64 *)f == NSH_IR_FILE)
+        for (u64 at = 8; at + 16 <= n;) { u64 sum; u32 b; mem_copy(&sum, f + at, 8); mem_copy(&b, f + at + 12, 4); if (b < 8 || b > n - at - 8 || (b & 3)) { g_nsh_ir_cut++; break; }
+            if (nsh_hb(0x4952ull, f + at + 8, b) == sum) nsh_ir_add(f + at + 8, b); else g_nsh_ir_cut++;
+            at += 8 + (u64)b; }
+    plat_free_pages(f);
+}
+static void nsh_ir_save(void) {   /* writer thread (and the end of preparation) */
+    if (!g_nsh_ir_dirty) return;
+    g_nsh_ir_dirty = 0; u64 m = NSH_IR_FILE, n = __atomic_load_n(&g_nsh_ir_n, __ATOMIC_ACQUIRE);   /* appended bytes never change: safe to write while adding goes on */
+    char p[NSH_PATH + 40]; Sb s = {p, 0, sizeof p}; sb_s(&s, g_nsh_cache); sb_s(&s, "/ngf_irpipes.bin"); p[s.n] = 0;
+    nsh_file_write2(p, (const u8 *)&m, 8, g_nsh_ir, n);
+}
+static WINAPI u32 nsh_ir_thread(void *arg) {
+    (void)arg;
+    for (;;) { u32 i = __atomic_fetch_add(&g_nsh_ir_next, 1, __ATOMIC_RELAXED); if (i >= g_nsh_ir_cnt) return 0;
+        const u8 *r = g_nsh_ir + g_nsh_ir_off[i]; int k = udr_ir_build(g_nsh_dev, r, *(const u32 *)(r + 4));
+        __atomic_add_fetch(k == 1 ? &g_nsh_ir_ok : &g_nsh_ir_bad, 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_nsh_ir_done, 1, __ATOMIC_RELEASE); }
+}
+static void nsh_ir_prepare(void) {
+    g_nsh_ir_cap = 256ull << 20; g_nsh_ir = (u8 *)VirtualAlloc(0, g_nsh_ir_cap, 0x2000 /* reserve only */, 1); if (!g_nsh_ir) { g_nsh_ir_cap = 0; return; }
+    u64 t0 = plat_ticks();
+    nsh_ir_load(g_nsh_cache); u32 own = g_nsh_ir_cnt; nsh_ir_load(g_nsh_seed); u32 seeded = g_nsh_ir_cnt - own;
+    void *th[64]; u32 k = 0, nt = (u32)g_nsh_pool_n;
+    for (u32 i = 0; i < nt && i < 64 && i < g_nsh_ir_cnt; i++) { void *h = CreateThread(0, 1u << 20, (void *)nsh_ir_thread, 0, 0, 0); if (h) th[k++] = h; }
+    if (!k && g_nsh_ir_cnt) nsh_ir_thread(0);
+    u64 last = plat_ticks(), gap = 0; u32 upd = 0;
+    for (u32 i = 0; i < k; i++) { while (WaitForSingleObject(th[i], 100) == 0x102) { nui_tick("BUILDING EFFECT PIPELINES", g_nsh_ir_done, g_nsh_ir_cnt, g_nsh_ir_ok); u64 now = plat_ticks(); if (now - last > gap) gap = now - last; last = now; upd++; } CloseHandle(th[i]); }
+    udr_set_ir_record(nsh_ir_add);
+    say("  n661 IRPREP: compute / tessellation / geometry pipelines recorded "); say_dec((i64)own); say(" (own) + "); say_dec((i64)seeded); say(" (seed), built during preparation "); say_dec((i64)g_nsh_ir_ok);
+    say(", not usable "); say_dec((i64)g_nsh_ir_bad); say(", in "); say_dec((i64)((plat_ticks() - t0) * 1000 / plat_ticks_per_sec())); say(" ms; records left out "); say_dec((i64)g_nsh_ir_cut); say("; screen updates meanwhile "); say_dec((i64)upd); say(", longest gap "); say_dec((i64)(gap * 1000 / plat_ticks_per_sec())); say(" ms\n");
+}
 static void nsh_prepare(void) {   /* start-up (blocking: the Preparing Shaders screen is SP-3); g_nsh_dev / g_nsh_pcache ready */
     Sb a = {g_nsh_mf_path, 0, NSH_PATH}; sb_s(&a, g_nsh_cache); sb_s(&a, "/ngf_manifest.bin"); g_nsh_mf_path[a.n] = 0;
     if (!g_nsh_seed[0]) {   /* n281 PR1: the release's shader_seed folder next to the program (metadata only: pipeline list, recipes, location index) is the default seed */
@@ -765,11 +827,13 @@ static void nsh_prepare(void) {   /* start-up (blocking: the Preparing Shaders s
     if (!g_nsh_mf_set || !g_nsh_pp || !g_nsh_rv || !g_nsh_ppx) { say("  NGF prepare: allocation failed - off\n"); g_nsh_prep = 0; return; }
     u64 c0 = plat_commit_avail(), t0 = plat_ticks(); g_nsh_vr[4] = (u64)udr_vram_usage(g_nsh_dev, &g_nsh_vr[0], &g_nsh_vr[2]);
     nsh_mf_load();
-    if (g_nsh_seed[0] && !g_nsh_mf_n) {   /* n276 SEED: no usable manifest of our own - start from the seed (saved into our cache at the next save) */
+    /* REGRESSION GUARD PERF-SEEDMERGE (n650): the seed is ADDED to our own records, never only used when we have none - an existing
+       profile (old or small manifest) ignored the whole seed (user run n622: 1967 own records, 0 from the seed). Duplicates drop by key. */
+    if (g_nsh_seed[0]) {
         char sv_[NSH_PATH]; mem_copy(sv_, g_nsh_mf_path, NSH_PATH); Sb s_ = {g_nsh_mf_path, 0, NSH_PATH}; sb_s(&s_, g_nsh_seed); sb_s(&s_, "/ngf_manifest.bin"); g_nsh_mf_path[s_.n] = 0;
-        u64 r15_ = g_nsh_ppc[15]; nsh_mf_load(); g_nsh_seedn[0] = g_nsh_mf_n; if (g_nsh_ppc[15] > r15_) g_nsh_seedn[2]++; if (g_nsh_mf_n) g_nsh_mf_dirty = 1; mem_copy(g_nsh_mf_path, sv_, NSH_PATH); }
+        u64 r15_ = g_nsh_ppc[15]; u32 own_ = g_nsh_mf_n; nsh_mf_load(); g_nsh_seedn[0] = g_nsh_mf_n - own_; if (g_nsh_ppc[15] > r15_) g_nsh_seedn[2]++; if (g_nsh_mf_n > own_) g_nsh_mf_dirty = 1; mem_copy(g_nsh_mf_path, sv_, NSH_PATH); }
     g_nsh_mf_n0 = g_nsh_mf_n; nsh_rc_load();
-    if (g_nsh_seed[0] && !g_nsh_flc[1]) nsh_seed_rc();   /* n276 SEED: recipes */
+    if (g_nsh_seed[0]) nsh_seed_rc();   /* n276 SEED: recipes (n650: always merged, PERF-SEEDMERGE) */
     if (g_nsh_inv) { u32 nt_ = (u32)g_nsh_pool_n; { u32 c = plat_ncpu(); if (c > 1 && c - 1 > nt_) nt_ = c - 1; } nsh_inv_run(nt_ ? nt_ : 1); }   /* n279 INVENTORY (dev) */
     if (g_nsh_seed[0]) { say("  n276 SEED (--ngf-prepare-seed, dev): "); say(g_nsh_seed); say(" - manifest pipelines taken from the seed "); say_dec((i64)g_nsh_seedn[0]); say(g_nsh_seedn[2] ? " (seed manifest rejected)" : ""); say(", recipes taken from the seed "); say_dec((i64)g_nsh_seedn[1]); say("\n"); }
     u32 nt = (u32)g_nsh_pool_n; { u32 c = plat_ncpu(); if (c > 1 && c - 1 > nt) nt = c - 1; } if (nt > 64) nt = 64; if (!nt) nt = 1; g_nsh_ppc[13] = nt;
@@ -1058,7 +1122,7 @@ static int nsh_translate(const NshReq *r, NshVar *x, char *err, int *stage_faile
 static int nsh_translate_pg(const NshProg *pg, const NshReq *r, NshVar *x, char *err, int *stage_failed) {   /* SP-1 first launch: pg may be a program found in the player's files */
     UdrShadercIn in; mem_fill(&in, 0, sizeof in); udr_shaderc_tag = pg->code_hash;
     in.code = pg->code; in.code_bytes = pg->code_bytes; in.sig = &pg->sig; in.stage = r->stage;
-    if (r->stage == UDRC_PS) { in.ps_early_z = (int)(r->early_z & 0xFF); in.ps_quad_mask = (r->early_z >> 12) & 0xF; in.ps_nokill = (r->early_z >> 16) & 1; if (in.ps_nokill) say("  w50 NOKILL: diagnostic PS variant translated (V_CMPX keep EXEC)\n"); }   /* w50 S1: bits 12-15 = the per-quad pixel mask */   /* w46_m9_14: bits 8 / 9 of early_z carry --ngf-ps-helpers (they reach the variant key and the recipe record with it) */
+    if (r->stage == UDRC_PS) { in.ps_early_z = (int)(r->early_z & 1); in.ps_cb_slots = (r->early_z & 0xFE) | ((r->early_z >> 10) & 1);   /* n635: slot mask in bits 1-7 and 10 */ in.ps_quad_mask = (r->early_z >> 12) & 0xF; in.ps_nokill = (r->early_z >> 16) & 1; if (in.ps_nokill) say("  w50 NOKILL: diagnostic PS variant translated (V_CMPX keep EXEC)\n"); }   /* w50 S1: bits 12-15 = the per-quad pixel mask */   /* w46_m9_14: bits 8 / 9 of early_z carry --ngf-ps-helpers (they reach the variant key and the recipe record with it) */
     if (r->stage != UDRC_PS && r->stage != UDRC_CS && ((g2s_diag_bigpos[0] && pg->addr == g2s_diag_bigpos[0]) || (g2s_diag_bigpos[1] && pg->addr == g2s_diag_bigpos[1]) || (g2s_diag_bigpos[0] && !(g_w50_vspos && g2s_diag_bigpos[0] > 1) && pg->code_bytes >= 24 && ((const u32 *)pg->code)[0] == 0xbeeb03ffu && ((const u32 *)pg->code)[2] == 0xc09a0d10u && ((const u32 *)pg->code)[3] == 0xc09c0d0cu && ((const u32 *)pg->code)[4] == 0xc09e0d00u))) { in.vs_bigpos = g_w50_vspos ? 2 : 1; say(g_w50_vspos ? "  w50 VSPOS: capturing VS translated, program 0x" : "  w50 BIGPOS: diagnostic VS translated, program 0x"); say_hex(pg->addr); say("\n"); }   /* w50 diag */
     if (r->stage == UDRC_PS && g_ngf_dbg_ps && pg->addr == g_ngf_dbg_ps) { in.dbg_pc = g_ngf_dbg_pc; in.dbg_regs = g_ngf_dbg_regs; say("  NGF dbg: PS translated with dbg_pc\n"); }   /* w60_140 dev */
     in.fix_z = (int)r->fix_z; in.binding_base = r->base; in.alloc = nsh_alloc; in.free = nsh_free; in.fetch_code = r->fetch; in.fetch_bytes = r->fetch_bytes;
@@ -1078,7 +1142,7 @@ static int nsh_translate_pg(const NshProg *pg, const NshReq *r, NshVar *x, char 
     /* the SPIR-V must use exactly the bindings of the plan (udr_prod.c compile): a mismatch means the layout would not match the shader */
     { const u32 *w = o->spv.spv; u32 nw = o->spv.n, bad = 0;
       for (u32 i = 5; i < nw; ) { u32 l = w[i] >> 16, op = w[i] & 0xFFFF; if (!l) break;
-          if (op == 71 && l >= 4 && w[i + 2] == 33 && !(g2s_native_bias && w[i + 3] == G2S_BIAS_BINDING) && !(g_w50_vspos && w[i + 3] == G2S_BIAS_BINDING - 1) /* P1b: the bias table (layout: nsh_bias_add) */ && (w[i + 3] < r->base || w[i + 3] >= r->base + o->plan.nbind) && !(((r->tmode >= 5 && r->tmode < 7) || r->gmode) && r->base && w[i + 3] == r->base - 1)) bad++;   /* (w60_190: the LS / HS user-data buffer at base - 1) */
+          if (op == 71 && l >= 4 && w[i + 2] == 33 && !(g2s_native_bias && w[i + 3] == G2S_BIAS_BINDING) && !(g_w50_vspos && w[i + 3] == G2S_BIAS_BINDING - 1) /* P1b: the bias table (layout: nsh_bias_add) */ && !(r->gmode == 2 && (r->gflags & 2) && w[i + 3] == G2S_SO_BINDING) /* REGRESSION GUARD DECAL (n433; n453 / n455, lost in the n431 port): the stream-out window of a native geometry stage (layout: c5_gpipe) */ && (w[i + 3] < r->base || w[i + 3] >= r->base + o->plan.nbind) && !(((r->tmode >= 5 && r->tmode < 7) || r->gmode) && r->base && w[i + 3] == r->base - 1)) bad++;   /* (w60_190: the LS / HS user-data buffer at base - 1) */
           i += l; }
       if (bad || o->plan.nbind > NSH_MAXB) { const char *m = bad ? "SPIR-V binding outside the plan" : "too many bindings in the plan"; u32 k = 0; while (*m) err[k++] = *m++; err[k] = 0; *stage_failed = 4; udr_shaderc_free(o); return 0; } }
     x->nwords = o->spv.n; x->nbind = o->plan.nbind;
@@ -1200,11 +1264,21 @@ static int nsh_rc_push(const NshRc *c, const u8 *shp) {   /* (g_nsh_lk held, or 
     NshRc t = *c; t.rec_bytes = (u32)nb; mem_copy(g_nsh_rc + g_nsh_rc_bytes, &t, sizeof t); if (c->nshp) mem_copy(g_nsh_rc + g_nsh_rc_bytes + sizeof t, shp, 36ull * c->nshp);
     x->off = g_nsh_rc_bytes; g_nsh_rc_bytes += nb; g_nsh_rc_n++; return 1;
 }
+/* n652 run-time fetch shaders: generated during play from the vertex layout, so they are not in the game's files. Keep each one (named by its
+   hash) in this machine's cache, so that the next preparation can translate the variants that need it. Local data; never in a distributed seed. */
+static void nsh_fetch_path(char *o, const char *dir, u64 h) { Sb a = {o, 0, NSH_PATH + 40}; sb_s(&a, dir); sb_s(&a, "/ngf_fetch"); o[a.n] = 0; if (dir == g_nsh_cache) plat_mkdir(o);
+    char x[17]; nsh_hex16(x, h); sb_s(&a, "/"); sb_s(&a, x); sb_s(&a, ".bin"); o[a.n] = 0; }
+static u8 *nsh_fetch_load(u64 h, u32 bytes) {
+    for (int k = 0; k < 2; k++) { const char *dir = k ? g_nsh_seed : g_nsh_cache; if (!dir[0]) continue; char p[NSH_PATH + 40]; nsh_fetch_path(p, dir, h); u64 n = 0; u8 *f = (u8 *)plat_read_file(p, &n); if (!f) continue;
+        u8 *r = n == bytes && nsh_hb(0x46455443ull, f, n) == h ? (u8 *)malloc(n) : 0; if (r) mem_copy(r, f, n); plat_free_pages(f); if (r) return r; }
+    return 0;
+}
 static void nsh_rc_add(const NshReq *r, u64 wh) {   /* a variant was translated (translation thread, g_nsh_lk held) */
     g_nsh_rcdbg[4]++; if (!g_nsh_rcx) { g_nsh_rcdbg[5]++; return; } if (!wh) { g_nsh_rcdbg[6]++; return; } if (r->check == 2) { g_nsh_rcdbg[7]++; return; }
     const NshProg *pg = &g_nsh_prog[r->prog]; NshRc c; mem_fill(&c, 0, sizeof c);
     c.vkey = r->var_key; c.code_hash = pg->code_hash; c.code_bytes = pg->code_bytes; c.whash = wh; c.stage = r->stage; c.fix_z = r->fix_z; c.early_z = r->early_z | (r->mrt_int << 16); c.base = r->base;   /* w60_204: mrt_int in early_z bits 16-31 (0 without --ngf-mrt-int: the record layout is unchanged) */
     c.fetch_bytes = r->fetch ? r->fetch_bytes : 0; c.fetch_hash = c.fetch_bytes ? nsh_hb(0x46455443ull, r->fetch, r->fetch_bytes) : 0;
+    if (c.fetch_bytes) { char p_[NSH_PATH + 40]; nsh_fetch_path(p_, g_nsh_cache, c.fetch_hash); if (plat_file_size(p_) != (i64)c.fetch_bytes) nsh_file_write2(p_, r->fetch, c.fetch_bytes, 0, 0); }
     c.ty_nvgpr = r->ty_nvgpr; c.ty_vcc = r->ty_vcc; c.ty_nuser = r->ty_nuser; c.ty_interp = r->ty_interp;
     for (u32 i = 0; i < NSH_PS_MAXIN; i++) { c.in_loc[i] = r->ty_in_loc[i]; c.in_fl[i] = r->ty_in_fl[i]; }
     static u8 sb[36 * NSH_MAXB]; u32 n = r->shp ? r->nshp : 0; if (n > NSH_MAXB) { g_nsh_rcdbg[8]++; return; } c.nshp = n;
@@ -1225,7 +1299,7 @@ static void nsh_rc_load(void) {
     plat_free_pages(f);
 }
 static void nsh_seed_rc(void) {   /* n276 SEED: the seed's recipes; later saves go to our own cache */
-    mem_copy(g_nsh_rc_dir, g_nsh_seed, NSH_PATH); nsh_rc_load(); g_nsh_rc_dir[0] = 0; g_nsh_seedn[1] = g_nsh_flc[1]; if (g_nsh_flc[1]) g_nsh_rc_dirty = 1;
+    u64 own_ = g_nsh_flc[1]; mem_copy(g_nsh_rc_dir, g_nsh_seed, NSH_PATH); nsh_rc_load(); g_nsh_rc_dir[0] = 0; g_nsh_seedn[1] = g_nsh_flc[1] - own_; if (g_nsh_flc[1] > own_) g_nsh_rc_dirty = 1;
     Sb a = {g_nsh_rc_path, 0, NSH_PATH}; sb_s(&a, g_nsh_cache); sb_s(&a, "/ngf_recipes.bin"); g_nsh_rc_path[a.n] = 0;
 }
 static void nsh_rc_save(void) {   /* temp + rename (only when it grew) */
@@ -1444,7 +1518,7 @@ static void nsh_inv_run(u32 nt) {   /* n279 INVENTORY: start-up, dev; blocking (
     { void *th[8]; u32 k = 0; g_nsh_fl_i = 0;
       for (u32 i = 0; i < st; i++) { void *h = CreateThread(0, 1u << 20, (void *)nsh_fl_thread, 0, 0, 0); if (h) th[k++] = h; }
       if (!k) nsh_fl_thread(0);
-      for (u32 i = 0; i < k; i++) { WaitForSingleObject(th[i], 0xFFFFFFFFu); CloseHandle(th[i]); } }
+      for (u32 i = 0; i < k; i++) { while (WaitForSingleObject(th[i], 100) == 0x102) nui_tick("READING GAME FILES", g_nsh_fl_i, g_nsh_fl_nf, 0); CloseHandle(th[i]); } }
     g_nsh_fl_left = 0; u64 ms = nsh_ms(plat_ticks() - t0);
     u64 bt[16], btc[16], bytes = 0, inexe = 0; mem_fill(bt, 0, sizeof bt); mem_fill(btc, 0, sizeof btc);
     /* coverage: the distinct programs of the recipes held (this cache + seed) */
@@ -1476,7 +1550,7 @@ static void nsh_fl_run(u32 nt, const u64 *vk, const u8 *vst, u32 nv) {   /* star
         char path[NSH_PATH + 24]; nsh_path(path, vk[i]); if (plat_file_size(path) > 0) continue;
         g_nsh_flc[3]++; NshRcx *x = nsh_rcx_slot(vk[i], 0); if (!x || x->off == ~0ull) continue;
         NshRc c; mem_copy(&c, g_nsh_rc + x->off, sizeof c); if (c.stage != vst[i]) continue;
-        g_nsh_flc[4]++; if (c.fetch_bytes) { g_nsh_flc[5]++; continue; }
+        g_nsh_flc[4]++; if (c.fetch_bytes) { u8 *fb = nsh_fetch_load(c.fetch_hash, c.fetch_bytes); if (!fb) { g_nsh_flc[5]++; continue; } free(fb); }
         want[nw++] = i; }
     if (!nw) { free(want); return; }
     g_nsh_flp_cap = 1; while (g_nsh_flp_cap < 2 * nw + 16) g_nsh_flp_cap *= 2;
@@ -1508,7 +1582,7 @@ static void nsh_fl_run(u32 nt, const u64 *vk, const u8 *vst, u32 nv) {   /* star
     { void *th[8]; u32 k = 0; g_nsh_fl_i = 0;
       for (u32 i = 0; i < st; i++) { void *h = CreateThread(0, 1u << 20, (void *)nsh_fl_thread, 0, 0, 0); if (h) th[k++] = h; }
       if (!k) nsh_fl_thread(0);
-      for (u32 i = 0; i < k; i++) { WaitForSingleObject(th[i], 0xFFFFFFFFu); CloseHandle(th[i]); } }
+      for (u32 i = 0; i < k; i++) { while (WaitForSingleObject(th[i], 100) == 0x102) nui_tick("READING GAME FILES", g_nsh_fl_i, g_nsh_fl_nf, 0); CloseHandle(th[i]); } }
     }   /* n278 */
     if (!g_nsh_noloc) {   /* n278 SHLOC: record where the scan found programs (relative path, size, offset, length - no game bytes) */
         for (u32 i = 0; i < g_nsh_flp_cap; i++) { NshFlp *e = &g_nsh_flp[i]; if (!e->code || e->fi == ~0u || e->fi >= g_nsh_fl_nf) continue;
@@ -1532,7 +1606,9 @@ static void nsh_fl_run(u32 nt, const u64 *vk, const u8 *vst, u32 nv) {   /* star
             for (u32 j = 0; j < c.nshp; j++) { u32 b; mem_copy(&b, shp + 36ull * j, 4); r.shp_b[j] = (u16)b; mem_copy(sw[j], shp + 36ull * j + 4, 32); }
             r.nshp = c.nshp; r.shp = sw; r.shaped = 1; }
         NshVar v; mem_fill(&v, 0, sizeof v); char err[160]; err[0] = 0; int sf = 0;
-        int ok = nsh_translate_pg(&pg, &r, &v, err, &sf); free(sw);
+        u8 *fb = 0; if (c.fetch_bytes) { fb = nsh_fetch_load(c.fetch_hash, c.fetch_bytes); r.fetch = fb; r.fetch_bytes = c.fetch_bytes; }
+        int ok = nsh_translate_pg(&pg, &r, &v, err, &sf); free(sw); free(fb);
+        if (!(k & 15)) nui_tick("TRANSLATING SHADERS", k, nw, 0);
         if (!ok) { g_nsh_flc[16]++; continue; }
         g_nsh_flc[13]++;
         if (nsh_hb(0x57484153ull, v.words, 4ull * v.nwords) != c.whash) { g_nsh_flc[15]++; free(v.words); continue; }   /* never a different shader */
@@ -1554,7 +1630,14 @@ static WINAPI u32 nsh_wr_thread(void *arg) {
     (void)arg;
     SetThreadPriority(GetCurrentThread(), -2);   /* below the translation thread */
     NgfTag *tg = ngf_ttag("SPIR-V cache writer");
+    u64 pc_t = plat_ticks();
     for (;;) {
+        /* REGRESSION GUARD PERF-PCSAVE (n652): the driver cache was written only at a clean exit (a killed or crashed run lost it). Every 3 minutes,
+           when it has grown by 1 MB or more. */
+        if (g_nsh_pcache && plat_ticks() - pc_t > 180 * plat_ticks_per_sec()) { pc_t = plat_ticks(); u64 n_ = udr_pcache_data(g_nsh_dev, g_nsh_pcache, 0, 0);
+            if (n_ > (g_nsh_pc_last_n ? g_nsh_pc_last_n : g_nsh_pc_loaded_bytes) + (1u << 20)) nsh_pc_save(); }
+        if (g_nui_done == 1) { static u64 h_; if (!h_) h_ = plat_ticks(); else if (plat_ticks() - h_ > 10 * plat_ticks_per_sec()) { g_nui_done = 2; nui_state("10 s after preparation"); } }
+        { static u64 is_; if (g_nsh_ir_dirty && plat_ticks() - is_ > 2 * plat_ticks_per_sec()) { is_ = plat_ticks(); nsh_ir_save(); } }
         nsh_lock(); NshWr *q = g_nsh_wq_h; if (q) { g_nsh_wq_h = q->next; if (!g_nsh_wq_h) g_nsh_wq_t = 0; g_nsh_wq_n--; g_nsh_wq_busy = 1; } nsh_unlock();
         tg->iters++; if (!q) { tg->sleeps++; plat_sleep_ms(5); continue; }
         tg->jobs++; u64 tb0 = __builtin_ia32_rdtsc();
@@ -2417,6 +2500,7 @@ static int ngf_res_rt_cached(u64 base, u32 *fmt, u32 *w, u32 *h, int *msaa) {
 static NshReq *nsh_make_req(u32 stage, u32 prog, u32 fix_z, u32 early_z, const NgfSt *s, const u8 *fetch, u32 fetch_bytes) {
     NshReq *q = (NshReq *)calloc(1, sizeof *q); if (!q) return 0;
     q->stage = stage; q->prog = prog; q->fix_z = fix_z; q->early_z = early_z;
+    if (stage == UDRC_PS) q->early_z |= (u32)(s->sh.ps_cbsl & 0xFE) | (u32)(s->sh.ps_cbsl & 1) << 10;   /* n635: decoded where the PS is translated */
     nsh_req_ty(q, &s->sh, stage);   /* R1-b / R1-d: the typed stage inputs */
     if (fetch_bytes) { q->fetch = (u8 *)malloc(fetch_bytes); if (!q->fetch) { free(q); return 0; } mem_copy(q->fetch, fetch, fetch_bytes); q->fetch_bytes = fetch_bytes; }
     return q;
@@ -2684,13 +2768,13 @@ static void ngf_shader_install(void) {
           else g_nsh_pc_wrap_bad++;
       }
       if (cdata && !nsh_pc_header_ok(cdata, csz, &g_nsh_ids)) { g_nsh_pc_hdr_bad = 1; cdata = 0; csz = 0; }
-      g_nsh_pcache = udr_pcache_create(dev, cdata, cdata ? csz : 0); g_nsh_pc_loaded_bytes = cdata ? csz : 0; if (fdata) plat_free_pages(fdata); }
+      g_nsh_pcache = udr_pcache_create(dev, cdata, cdata ? csz : 0); udr_set_ir_pcache(dev, g_nsh_pcache); g_nsh_pc_loaded_bytes = cdata ? csz : 0; if (fdata) plat_free_pages(fdata); }
     { u32 n = plat_ncpu(); n = n > 1 ? n - 1 : 1; u64 ram = plat_commit_avail() / (256ull << 20); if (ram < n) n = ram < 1 ? 1 : (u32)ram; if (n > NSH_THREADS_MAX) n = NSH_THREADS_MAX; g_nsh_pool_n = (int)n; }
     { u64 q0 = plat_ticks(), c0 = __builtin_ia32_rdtsc(), f = plat_ticks_per_sec(), q1;   /* N44: calibrate the cycle counter against QPC (~20 ms, once) */
       do q1 = plat_ticks(); while (q1 - q0 < f / 50);
       u64 c1 = __builtin_ia32_rdtsc(); g_nsh_tsc_per_tick = (c1 - c0) / (q1 - q0 ? q1 - q0 : 1); if (!g_nsh_tsc_per_tick) g_nsh_tsc_per_tick = 1; }
     g_nsh_xm = (NshXm *)calloc(NSH_XM, sizeof(NshXm));   /* N50 (no table = the per-flip paths only) */
-    if (g_nsh_prep) nsh_prepare();   /* SP-1 */
+    if (g_nsh_prep) { Sb sp_ = {g_nui_shot_path, 0, sizeof g_nui_shot_path}; sb_s(&sp_, g_nsh_cache); sb_s(&sp_, "/prep_screen.bmp"); g_nui_shot_path[sp_.n] = 0; nui_begin(); nsh_prepare(); nsh_ir_prepare(); nui_close(); }   /* SP-1 */
     g_nsh_on = 1;
     if (g_nsh_trwake) g_nsh_trev = CreateEventA(0, 0, 0, 0);   /* n208 TRWAKE (auto-reset; 0 = the old Sleep(2) poll) */
     CreateThread(0, 16u << 20, (void *)nsh_tr_thread, 0, 0, 0);

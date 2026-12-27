@@ -95,6 +95,7 @@ static u64 s4_cb_ticks(void *u) { (void)u; return plat_ticks(); }
 static void s4_cb_sleep(void *u, u32 ms) { (void)u; plat_sleep_ms(ms); }
 static void s4_cb_log(void *u, const char *s) { (void)u; say(s); }
 static volatile u32 g_s4_wake_fb;   /* w46 M6 item 3: 1 = --ngf-s4-wake fell back to the poll (no timeline semaphore / wait error) */
+/* REGRESSION GUARD LBL: lights wrong after a camera cut. Cause: older completion label delivered after the game re-armed it. Fixed: n466/n467. Check beth_cut,lodge_cut before changing this (guards.py). */
 static void s4_thread(void) {
     vofin_set_cthr();   /* w46_m9_3: a frame-limit exit reached on this thread runs on its own thread (ud_vofin.h) */
     int wake = g_ngf_s4_wake;   /* w46 M6 item 3 (--ngf-s4-wake, dev, default off): wait for the GPU's next completed submission (bounded 1 ms: CPU-written
@@ -103,6 +104,7 @@ static void s4_thread(void) {
     while (__atomic_load_n(&g_s4_thr_run, __ATOMIC_ACQUIRE)) { sc_step(&g_s4); sc_step_early(&g_s4);
         if (wake && g_nr_vk) { if (udr_wait_gpu(g_nr_vk, 1000) >= 0) continue; wake = 0; __atomic_store_n(&g_s4_wake_fb, 1, __ATOMIC_RELEASE); }   /* -1: today's poll from now on (run-time detection) */
         plat_sleep_ms(1); } }
+/* REGRESSION GUARD LBL: lights wrong after a camera cut. Cause: older completion label delivered after the game re-armed it. Fixed: n466/n467. Check beth_cut,lodge_cut before changing this (guards.py). */
 static void s4_install(void) {   /* ngf_c5_install */
     if (!g_ngf_s4) return;
     const char *why = !g_ngf_only ? "--ngf-only (S4 is tested only in NGF-only mode, ROADMAP 0.18)" : !g_ngf_s3 ? "--ngf-s3 (continuous execution)" : !g_ngf_c5_frame ? "the C5 configuration" :
@@ -115,6 +117,8 @@ static void s4_install(void) {   /* ngf_c5_install */
     if (g_w50_el == 3 || (g_ngf_el_rtrb && g_ngf_rtrb)) cb.early_wb = s4_cb_early_wb;   /* n234 ELRTRB (audit w5 F1): with --ngf-rt-readback at every level */
     sc_init(&g_s4, &cb, r, pay, pta, scr, g_ngf_s4_frames, g_ngf_s4_wait_ms, g_ngf_s4_wait_ms);
     g_s4.prodchk = g_ngf_w9pc;   /* audit w9 PRODCHK (dev, OFF) */
+    g_s4.supersede = g_ngf_c5_probeps == 0x860 || g_ngf_c5_probeps == 0x861 || N468_ON();   /* n466 SUPERSEDE (agent GROUND, dev, OFF): 0x860 = rule + in-memory light record, 0x861 (n467) = the rule alone, nothing else changed */
+    if (g_s4.supersede) say("  n466 SUPERSEDE (switch 0x860 / 0x861, dev): an older label write is skipped when the game re-armed the label and signalled the same value again\n");
     __atomic_store_n(&g_s4_thr_run, 1, __ATOMIC_RELEASE);
     if (!(g_fs_host_h[1] = CreateThread(0, 1u << 20, (void *)s4_thread, 0, 0, 0))) { say("  NGF S4: completion thread could not start - off\n"); __atomic_store_n(&g_s4_thr_run, 0, __ATOMIC_RELEASE); g_ngf_s4 = 0; return; }
     __atomic_store_n(&g_s4_on, 1, __ATOMIC_RELEASE);
@@ -126,12 +130,14 @@ static void s4_install(void) {   /* ngf_c5_install */
         say(g_ngf_mem_wbnopace ? "ON\n" : "off (F1 needs --ngf-p1cr --ngf-mem-wbage)\n"); }
 }
 /* ngf.c hooks (game threads): one record per sync call, from its arguments */
+/* REGRESSION GUARD LBL: lights wrong after a camera cut. Cause: older completion label delivered after the game re-armed it. Fixed: n466/n467. Check beth_cut,lodge_cut before changing this (guards.py). */
 static void s4_ngf(u32 kind, u64 cb, u64 addr, u64 val, u32 sel, u32 mask, u32 ref, u32 n, const void *src) {
     if (!__atomic_load_n(&g_s4_on, __ATOMIC_ACQUIRE)) return;
     u64 chunk = w50_cbr_ok(cb) ? w50_cbr(cb, 0) : 0;   /* the cb object's +0 = the chunk being written (ngf_on_submit matches it) */
     if (kind == SC_DATA && (!src || !mem_ok((u64)src, (u64)n * 4))) src = 0;
     sc_rec(&g_s4, kind, chunk, addr, val, sel, mask, ref, n, src);
 }
+/* REGRESSION GUARD LBL: lights wrong after a camera cut. Cause: older completion label delivered after the game re-armed it. Fixed: n466/n467. Check beth_cut,lodge_cut before changing this (guards.py). */
 static void s4_submit(u64 dcb) { if (__atomic_load_n(&g_s4_on, __ATOMIC_ACQUIRE)) sc_submit(&g_s4, dcb); }   /* ngf_submit.c */
 static void s4_el_counts(u64 *o) { o[0] = g_s4.n_emk; o[1] = g_s4.n_ewr; o[2] = g_s4.n_eheld; o[3] = g_s4.n_ewbw; }
 static void s4_mark_early(u32 et, u32 ser) { if (__atomic_load_n(&g_s4_on, __ATOMIC_ACQUIRE)) sc_mark_early(&g_s4, et, ser); }   /* w50 EARLYLBL */
@@ -152,17 +158,19 @@ static int s4_flip_rec(int idx, i64 arg) {
 static void s4_flip_wait(void) { if (__atomic_load_n(&g_s4_on, __ATOMIC_ACQUIRE)) sc_flip_wait(&g_s4); }
 static void s4_on_finish(void) { __atomic_store_n(&g_s4.exiting, 1, __ATOMIC_RELEASE); }   /* w46_m9_3: e5_finish (any thread, first line): flip waits end, counted apart */
 static void s4_report(void) {   /* exit (e3_loader.c after s2_report) */
+    __atomic_store_n(&g_s4.exiting, 1, __ATOMIC_RELEASE);   /* n291: every s4_report call is an exit path (also the --timeout / watchdog / frame-limit exits that do not run e5_finish first): a game flip after S4 stopped is then the counted exit artefact of w46_m9_4d, not an exit-78 prerequisite trip */
     if (!__atomic_load_n(&g_s4_on, __ATOMIC_ACQUIRE)) return;
     sc_shutdown(&g_s4, 2000); __atomic_store_n(&g_s4_thr_run, 0, __ATOMIC_RELEASE); __atomic_store_n(&g_s4_on, 0, __ATOMIC_RELEASE);
     const ScCore *c = &g_s4; u64 f = sc_failures(c) + c->n_flip_fail;
     say("NGF S4 write mode (--ngf-s4, dev): recorded EOP "); say_dec((i64)c->n_rec[SC_LABEL_EOP]); say(" / EOS "); say_dec((i64)c->n_rec[SC_LABEL_EOS]); say(" / writeData "); say_dec((i64)c->n_rec[SC_DATA]);
     say(" / waits "); say_dec((i64)c->n_rec[SC_WAIT]); say(" / barriers "); say_dec((i64)c->n_rec[SC_BARRIER]); say(" / flips "); say_dec((i64)c->n_rec[SC_FLIP]);
     say("; written EOP "); say_dec((i64)c->n_wr[SC_LABEL_EOP]); say(" / EOS "); say_dec((i64)c->n_wr[SC_LABEL_EOS]); say(" / writeData "); say_dec((i64)c->n_wr[SC_DATA]); say(" / flips "); say_dec((i64)c->n_wr[SC_FLIP]);
+    say("\n    n466 SUPERSEDE (switch 0x860 / 0x861 "); say(c->supersede ? "ON" : "off"); say("): label signals recorded on a re-armed label "); say_dec((i64)c->n_rearm); say(", older same-value writes skipped "); say_dec((i64)c->n_super); say(", stores in progress at the re-arm repaired "); say_dec((i64)c->n_super_fix);
     say("\n    early writes (before GPU completion; must be 0) "); say_dec((i64)c->n_early); say(", unmapped skips "); say_dec((i64)c->n_skip_unmapped); say(", never submitted "); say_dec((i64)c->n_drop_nosub);
     say(", pending at exit "); say_dec((i64)c->n_pending_shutdown); say(", values completed "); say_dec((i64)c->n_vals); say(", marker not monotonic "); say_dec((i64)c->n_mk_nonmono);
     say("\n    write-back before labels: stalls "); say_dec((i64)c->n_wb_stall); say(" (max "); say_dec((i64)c->wb_stall_max_ms); say(" ms), drain_upto pending "); say_dec((i64)g_s4_wb_busy); say(" ("); s4_say_why(); say("), no write-back configured (visibility n/a) "); say_dec((i64)g_s4_wb_na);
     say("\n    waitOnAddress: gated "); say_dec((i64)c->n_wait_gate); say(" (NGF producer "); say_dec((i64)c->n_wait_prod); say(", CPU target already true "); say_dec((i64)c->n_wait_ok); say(", waited "); say_dec((i64)c->n_wait_waited);
-    say(", TIMEOUTS "); say_dec((i64)c->n_wait_fail); say("); rings: record full "); say_dec((i64)c->n_ring_full); say(" (lost "); say_dec((i64)c->n_ring_fail); say("), payload full "); say_dec((i64)c->n_pay_full); say(" (lost "); say_dec((i64)c->n_pay_fail);
+    say(", TIMEOUTS "); say_dec((i64)c->n_wait_fail); say(", producer-address table full "); say_dec((i64)c->n_pt_full); say("); rings: record full "); say_dec((i64)c->n_ring_full); say(" (lost "); say_dec((i64)c->n_ring_fail); say("), payload full "); say_dec((i64)c->n_pay_full); say(" (lost "); say_dec((i64)c->n_pay_fail);
     say("), high water records "); say_dec((i64)c->hw_live); say(" / payload KB "); say_dec((i64)(c->hw_pay >> 10));
     say("\n    flips: before NGF execution (not rendered) "); say_dec((i64)g_s4_pre_flips); say(", waits (frames in flight) "); say_dec((i64)c->n_flip_wait); say(" (timeouts "); say_dec((i64)c->n_flip_fail); say(", ended by the program exit "); say_dec((i64)c->n_flip_exit); say("; frame-limit exit run off this thread "); say_dec((i64)g_vofin_handoffs); say(" (later requests "); say_dec((i64)g_vofin_repeat); say(")");
     say("); submit -> write latency max "); say_dec((i64)(c->lat_max * 1000000 / plat_ticks_per_sec())); say(" us, mean "); say_dec((i64)(c->lat_n ? c->lat_sum / c->lat_n * 1000000 / plat_ticks_per_sec() : 0)); say(" us");

@@ -15,7 +15,7 @@
 
 enum { C5_X_N = 1 << 16, C5_B_N = 1 << 19, C5_DD_N = 1 << 18, C5_REG_N = 8192, C5_LB = 2 * NSH_MAXB };
 enum { C5_REG_NP = NSH_PIPE_N > C5_REG_N ? NSH_PIPE_N : C5_REG_N };   /* P1c-R R16 (--ngf-p1cr): every NshPipe can be registered (C5_REG_N stays the limit without the option) */
-enum { C5_PERM = 128u << 20, C5_CIRC0 = (768u << 20) - C5_PERM, C5_BULK_DEF = 384u << 20, C5_BK_MIN = 64u << 10, C5_BK_CLS = 13, C5_BK_N = 32768, C5_BK_MAX = 16u << 20 };   /* w60_183: classes from g_c5_bkmin (4 .. 64 KB) up to 16 MB */   /* w60_176 (--ngf-c5-bulk): [C5_PERM, C5_PERM + C5_BULK) bulk cache, the circular part after it (same 768 MB ring) */   /* w60_127: [256, C5_PERM) GPU-written ranges (kept); [C5_PERM, end) per-flip copies, recycled */
+enum { C5_PERM = 128u << 20, C5_CIRC0 = (768u << 20) - C5_PERM, C5_BULK_DEF = 384u << 20, C5_BK_MIN = 64u << 10, C5_BK_CLS = 16 /* n407: was 13; classes above 16 MB are used only with switch 0x7f6 / 0x7f7 */, C5_BK_N = 32768, C5_BK_MAX = 16u << 20 };   /* w60_183: classes from g_c5_bkmin (4 .. 64 KB) up to 16 MB */   /* w60_176 (--ngf-c5-bulk): [C5_PERM, C5_PERM + C5_BULK) bulk cache, the circular part after it (same 768 MB ring) */   /* w60_127: [256, C5_PERM) GPU-written ranges (kept); [C5_PERM, end) per-flip copies, recycled */
 static u64 g_c5_bulk_sz = C5_BULK_DEF;   /* w50 BULKMB (--ngf-c5-bulk-mb MB, dev, OFF = 384): size of the content-checked bulk cache inside the C5 ring (the ring grows by the same amount) */
 #define C5_BULK g_c5_bulk_sz
 static u32 g_w50_ramvs; static volatile u64 g_w50_rvn; static u32 g_w50_dfbk, g_dfb_vrid, g_dfb_vdep, g_dfb_dirty, g_dfb_wpass; static u64 g_w50_dfbk_n[6]; static u32 g_dfb_pass, g_dfb_cpass;   /* DFBK 2: pass serial / pass of the current copy */   /* w50 DFBK (--ngf-c5-dfbk): 0 depth copies, 1 bindings rebound, 2 not resolved */
@@ -24,6 +24,10 @@ static u32 g_w50_ramvs; static volatile u64 g_w50_rvn; static u32 g_w50_dfbk, g_
    C5 ring grows by the extra kept bytes (bulk + circular part unchanged); the capfix STOP rule keeps its ratio (120 / 128 = 15 / 16).
    Decided once, at the ring creation (c5_budget_decide). Arrays are sized for C5_PERM_MAX; loops use the runtime size. */
 enum { C5_PERM_MAX = 768u << 20 };
+/* n615 GROWTH: g_nm_kcom = bytes of the kept region that have memory (0 = the whole region, not sparse); g_nm_kmax = the most it may
+   become. The region's addresses are fixed; only the memory behind them is added, within the VRAM budget. */
+static u64 g_nm_kcom, g_nm_kmax, g_nm_kexp, g_nm_kgrown; static u32 g_nm_growoff;
+#define C5_KLIM (g_nm_kcom ? g_nm_kcom : (u64)C5_PERMR)
 static void w47_gd_setup(void);   /* w47 G-DIFF (ngf_geo.c) */   /* w47 F1: arrays for the kept region of --ngf-mem-full (768 MB); every other mode uses 128 - 256 MB of them as before */
 static void c5_budget_decide(void);
 static u64 g_c5_permr = C5_PERM, g_nm_hring = UDR_HOST_RING_BYTES; static int g_ngf_mem_budget;   /* 0 off, 128 / 192 / 256 MB, -1 auto */
@@ -31,6 +35,7 @@ static u64 g_c5_permr = C5_PERM, g_nm_hring = UDR_HOST_RING_BYTES; static int g_
    C5_CIRC0 = 640 MB = 384 + 256); the ring = kept region + g_c5_circ0. Pool high-water / demand for the per-pool report (NMSOAK + exit). */
 #define NM_HAVE_C5POOL 1   /* w60_263: ngf_mem.c prints the circular / bulk pools (absent in the w45 host harness) */
 static u64 g_c5_circ0 = C5_CIRC0, g_c5_cpeak, g_c5_cdem; static int g_ngf_mem_tier, g_c5_tier_on; static void c5_tier_decide(void);
+static int g_n295_lvopt = -1, g_n295_lv, g_n295_ringsys, g_n295_nomf, g_n297_nogd;   /* n297: --ngf-lowvram-nogdiff = the n295/n296 profile (G-DIFF off); default keeps G-DIFF with its shadow in system memory */ static u64 g_n295_impool = 512ull << 20;   /* n295 LOWVRAM (dev): --ngf-mem-lowvram auto|on|off (auto = device-local budget or heaps under 6 GB), --ngf-lowvram-ringsys (C5 ring + IMMUT pool in system memory), --udr-no-memfall */
 static u32 g_ngf_mem_tier_circ;   /* w60_264 (--ngf-mem-tier-circ MB, dev): the circular part of the chosen tier (0 = the table); device limits still apply */
 #define C5_PERMR g_c5_permr
 #define NM_HRING g_nm_hring
@@ -60,12 +65,16 @@ typedef struct {
     u32 twf;                                    /* w60_208 (--ngf-c5-twin-fwd): image copied into the depth twin X->dep before this record's pass (0 none) */
     u32 bf;                                     /* w46_m9_28 (--ngf-c5-buf-fwd): 1 + index of the span -> image forward emitted after this dispatch (0 none) */
     u32 xf_img; float xf_col[4];                /* w46_m9_20 (--ngf-x-rtfill, EXPERIMENTAL PROOF): after this dispatch, clear this image to this colour (0 none) */
+    u64 n324_cs;                                /* n324 (diagnostic): kind 4 - the compute shader's code address */
+    u64 xf_mb[3]; u32 xf_mi[3], xf_mn;          /* n326 COVERED IMAGES: other rendered-to images whose memory lies inside a zero fill (bases, registry ids at record time, count) - cleared with it */
+    u64 n325_ck; u32 n325_sk, n325_li;          /* n325 UIORD (diagnostic): the submitted chunk this record came from, submit call serial << 8 | chunk index in the call, index in the chunk's list */
+    u64 xf_base; u32 xf_fmt, xf_zero;           /* n322 FILL IDENTITY: the memory this dispatch fills with a uniform pattern (0 none), the format the colour was made for, 1 = the pattern is all zero */
     u32 rep;                                    /* w60_254 R30 (--ngf-c5-ringfix): epoch + 1 this record holds open in the circular part (0 none; ngf_mem.c nm_rf_*) */
     u32 w47ib;                                  /* w47 IMMUT (--ngf-c5-immut): index data at ioff in this buffer (the IMMUT pool) instead of the ring (0 = ring) */
     u32 w12vo;                                  /* audit w12 W12-2 (--ngf-index-offset): VGT_INDX_OFFSET of the draw (setBaseIndex), added to every vertex index */
 } NgfX;
 /* one row of ngf_frame_N_draws.tsv per draw seen in the window (recorded or not): why, the targets and what the registry holds */
-typedef struct { u32 reason, xi, pipe, kind, count, ncol, pass, order, dwant, dhave, pw, ph; int dst, st[4]; u32 want[4], have[4]; u64 rt[4], dep; float vp[4]; u32 cid[2], did, fbk; u32 rid[3]; u64 miss; int mst; u32 rtw, rth; u64 vsa, psa; u32 zs; } C5Dg;   /* w60_158: shader code addresses (VS / PS, or CS) */   /* w60_125: rid = registry image ids of rt0..2 (also for rejected draws); miss = the T# base not on NGF */   /* cid / did: NGF image ids (w60_118); fbk: feedback copies before it */
+typedef struct { u32 reason, xi, pipe, kind, count, ncol, pass, order, dwant, dhave, pw, ph; int dst, st[4]; u32 want[4], have[4]; u64 rt[8], dep; float vp[4]; u32 cid[2], did, fbk; u32 rid[3]; u64 miss; int mst; u32 rtw, rth; u64 vsa, psa; u32 zs; } C5Dg;   /* w60_158: shader code addresses (VS / PS, or CS) */   /* w60_125: rid = registry image ids of rt0..2 (also for rejected draws); miss = the T# base not on NGF */   /* cid / did: NGF image ids (w60_118); fbk: feedback copies before it */
 typedef struct { u32 bad, nb, ce, nsd; u32 sds[2], sdd[2], sdw[2], sdh[2], sdt, cs; u64 miss, ps; u32 alt[C5_LB]; u64 bb[C5_LB]; UdrBinding b[C5_LB]; u64 src[C5_LB]; u32 srcn[C5_LB]; u32 sn[C5_LB]; u16 bz[C5_LB]; u64 na[C5_LB]; u32 nl[C5_LB]; u32 ncpb, cpb0[4], cpbn[4], cpdone; u32 rep; u32 njs; } NgfC5W;   /* src / srcn: w60_134, the game memory of a read-only buffer binding (re-copied at submit) */   /* one draw being recorded (the game thread's stack) */
 typedef struct { u64 base, bytes, off, ep, hash; u32 bk, pad; } C5Dd;   /* w60_176: hash of the bytes copied, bk = bulk block index + 1 (0: circular / kept copy) */   /* w60_124: ep = the flip the copy was made in (copies are shared within one flip only) */
 typedef struct { u32 id; const UdrPipe *pipe; const UdrPipelineCreate *pc; } C5Reg;
@@ -174,7 +183,41 @@ static u32 g_w50_dgnoce, g_w50_dgll; static volatile u64 g_w50_dgce[4];   /* n25
 static u32 g_w50_dgen; static u64 *g_w50_dgk; static volatile u64 g_w50_dgn[4], g_w50_dgh[2][26];   /* n248 RMIR-DGEN (--ngf-mem-rmir-dgen, dev, OFF): an RMIR binding whose bytes changed between its draw call and its submit -> its spans take the draw-call copy (draw-call bytes) for the rest of the run; [0] changed, [1] spans learned, [2] bindings copied at the draw call for learned spans; dgh = checked / changed by log2(bytes) */   /* n247 DRAWSUB (--ngf-diag-drawsub, dev, OFF): buffer bindings hashed at the draw call and again at submission (before resolution); [0..1] RMIR-served checked / changed, [2..3] draw-call copies, [4..5] other, [6] not readable */   /* w60_136 (--ngf-c5-solo): a binding's descriptor words (images: T# + S#) or V# + the first bytes of its memory, taken at record time */
 enum { C5_SN_N = 1 << 17 };
 static C5Sn *g_c5_sn; static volatile u32 g_c5_nsn; static u32 *g_c5_bsn; static NgfSh *g_c5_xsh;   /* per binding: snapshot index + 1; per record: the typed shader state (PS inputs) */
-typedef struct { u64 base; u32 ali, vf; UdrBinding reg; } C5Alt;   /* w60_168 (--ngf-c5-lwexec): a sampled read with both an alias and a registry image */
+typedef struct { u64 base; u32 ali, vf; UdrBinding reg; u32 tw, th, tf, ex; } C5Alt;   /* w60_168 (--ngf-c5-lwexec): a sampled read with both an alias and a registry image; n319: + the read's level size, format and exact-size flag */
+/* n319 LAST-WRITER IDENTITY (dev candidate, 23 Dec; user reports D8 / D9 / D10, E6 history t135). The interface draws each small widget into a
+   SHARED scratch target (one memory address, many sizes), then a game shader copies it into a card. On the PS4 the bytes at the address are the
+   truth: a read sees whatever was written there last. NGF keeps one alias image per (address, format, size), so several aliases live at one
+   address; a sampled read took the NEWEST-CREATED alias that is at least as large and less than 64 texels larger - not the one written last -
+   and the execution-time rule (lwexec) only chose between that one alias and the registry image. Rules now: (1) at execution a sampled read
+   binds the alias that wrote its address LAST in submission order whenever that alias fits the read (same size rule, same format class);
+   (2) a read of an address that has ever been a colour-target address gets this check even when no alias fitted at record time (command
+   buffers are recorded out of order); (3) a colour target whose viewport is larger than the registry image at its address is another surface
+   of a shared address and gets an alias of its own size. No draw is skipped; only which of OUR images stands for the address changes. */
+static u64 g_n319_tb[4096]; static volatile u64 g_n319_c[8];
+/* REGRESSION GUARD D8: bright ring, stacked text on choices. Cause: the fill that clears an image through its memory was not recognised. Fixed: n323. Check book before changing this (guards.py). */
+/* REGRESSION GUARD D10: RS / button prompts flicker. Cause: read bound to another image at the same address. Fixed: n319. Check ep6 before changing this (guards.py). */
+static void n319_tgt_add(u64 base) { u32 h = (u32)((base >> 8) * 0x9E3779B1u) >> 20; for (u32 k = 0; k < 8; k++) { u32 i = (h + k) & 4095; u64 v = __atomic_load_n(&g_n319_tb[i], __ATOMIC_RELAXED); if (v == base) return; if (!v) { __atomic_store_n(&g_n319_tb[i], base, __ATOMIC_RELAXED); return; } } }
+static u64 g_n323_fb[32]; static volatile u32 g_n323_nfb;   /* fb: memory of images that received a fill (who draws into / samples them is logged) */
+/* REGRESSION GUARD D8: bright ring, stacked text on choices. Cause: the fill that clears an image through its memory was not recognised. Fixed: n323. Check book before changing this (guards.py). */
+static int n323_fb_has(u64 base) { u32 n = g_n323_nfb; if (n > 32) n = 32; for (u32 i = 0; i < n; i++) if (g_n323_fb[i] == base) return 1; return 0; }
+/* REGRESSION GUARD D8: bright ring, stacked text on choices. Cause: the fill that clears an image through its memory was not recognised. Fixed: n323. Check book before changing this (guards.py). */
+static void n323_fb_add(u64 base) { if (n323_fb_has(base)) return; u32 i = __atomic_fetch_add(&g_n323_nfb, 1, __ATOMIC_RELAXED); if (i < 32) g_n323_fb[i] = base; }
+/* REGRESSION GUARD D8: bright ring, stacked text on choices. Cause: the fill that clears an image through its memory was not recognised. Fixed: n323. Check book before changing this (guards.py). */
+static void n323_who(u64 base, u64 ps, u64 vs, u32 role, u32 kind, u32 blend) {   /* role 0 draws into it, 1 samples it; one line per (memory, shader, role) */
+    static u64 s_k[96][3]; static volatile u32 s_n; u32 n = s_n; if (n > 96) n = 96; for (u32 i = 0; i < n; i++) if (s_k[i][0] == base && s_k[i][1] == ps && s_k[i][2] == role) return;
+    u32 i = __atomic_fetch_add(&s_n, 1, __ATOMIC_RELAXED); if (i >= 96) return; s_k[i][0] = base; s_k[i][1] = ps; s_k[i][2] = role;
+    say("  n323 FILLED IMAGE "); say_hex(base); say(role ? " is sampled by ps " : " is drawn into by ps "); say_hex(ps); say(" vs "); say_hex(vs); say(" kind "); say_dec(kind); if (!role) { say(" blend "); say_dec(blend); } say(" flip "); say_dec((i64)g_c5_ep); say("\n"); }
+/* n324 (diagnostic + rule refinement, 23 Dec): (a) ORDER - for memory an image owns that a one-written-buffer dispatch writes, two flips of the records that touch
+   it in SUBMISSION order (the dispatch, the draws into the image, the reads of it): is the dispatch a clear before the draws or a pass after them?
+   (b) the code signature of such dispatches: length in dwords up to the end-of-program word and an FNV-1a hash of the code bytes (reference: the three kernels
+   named in the E6 history - copy 12 dwords, value fill 27 dwords, pattern fill 18 dwords - by the same measure). Information only: rules act on binding shape. */
+typedef struct { u64 base, lo; u32 img, f0, n, wn[4]; } N324W;   /* n325: wn = lines per window (0 = the two flips after the first sight; 1..3 = flips 3000, 6000, 8700 - inside the scene, the first sight is usually the loading screen) */ static N324W g_n324_w[8]; static volatile u32 g_n324_nw;
+static void n324_watch2(u64 base, u32 img, u64 lo) { u32 n = g_n324_nw; if (n > 8) n = 8; for (u32 i = 0; i < n; i++) if (g_n324_w[i].base == base) return; u32 i = __atomic_fetch_add(&g_n324_nw, 1, __ATOMIC_RELAXED); if (i < 8) { g_n324_w[i].base = base; g_n324_w[i].lo = lo; g_n324_w[i].img = img; g_n324_w[i].f0 = (u32)g_c5_ep; g_n324_w[i].n = 0; for (u32 q = 0; q < 4; q++) g_n324_w[i].wn[q] = 0; } }   /* n326: lo = the start of the buffer that reaches this image (0 = the buffer starts at the image) */
+static void n324_watch(u64 base, u32 img) { n324_watch2(base, img, 0); }
+static int n324_sig(u64 code, u32 *nd, u64 *hh);
+static volatile u64 g_n321_f0; static int n321_win(u32 ep, u32 n) { u64 f = g_n321_f0; return f && ep >= f + 40 && ep < f + 40 + n; }   /* n321 (diagnostic): the interface log window = flips +40.. after the first draw into a dialogue card */
+/* REGRESSION GUARD D10: RS / button prompts flicker. Cause: read bound to another image at the same address. Fixed: n319. Check ep6 before changing this (guards.py). */
+static int n319_tgt_has(u64 base) { u32 h = (u32)((base >> 8) * 0x9E3779B1u) >> 20; for (u32 k = 0; k < 8; k++) { u64 v = __atomic_load_n(&g_n319_tb[(h + k) & 4095], __ATOMIC_RELAXED); if (v == base) return 1; if (!v) return 0; } return 0; }
 enum { C5_ALT_N = 65536, C5_XLW_N = 1024 };
 static C5Alt *g_c5_alt; static u32 g_c5_nalt, *g_c5_balt; static u64 *g_c5_bbase;   /* per binding: alt index + 1; the T# base of a storage image */
 /* w60_215 (--ngf-c5-recycle, dev): over a long window (--ngf-c5-frames K) the record, binding, diag and alt tables were append-only, so
@@ -208,6 +251,7 @@ static u32 g_w50_plum_a, g_w50_plum_b, g_w50_plum_pi; static u64 g_w50_plum_pf, 
 #define W50_PLUM_N 4096u
 #define W50_PLUMD_TAG 0x4E3F4000u   /* w50 PLUMD: + PLUM slot (4096) */
 static u32 g_w50_plumd; static u64 g_w50_probe_from;
+static int w50_434(void) { return g_w50_probe_from >= 883 && g_w50_probe_from <= 885; }   /* n436 */
 /* w50 EARLYLBL (--ngf-early-label [2], dev, OFF; user approval 15 Dec 11:46): a chunk that carries a label / writeData record ends a split
    point; at execution, before the first record after it, the open pass is closed, a full barrier and an early marker (UDR_OP_MARKER, tag bit
    31) are emitted - the backend ends the GPU submission there - and S4 completes those chunks' labels with the early tag (its submission's
@@ -218,15 +262,21 @@ enum { W50_EL_N = 32 };   /* n185: table of 32; n188: points used = g_w50_elcap 
 static u32 g_w50_elcap = 8;
 static u32 g_w50_elo[W50_EL_N], g_w50_els[W50_EL_N], g_w50_eln, g_w50_etag, g_w50_elfw = ~0u; static u64 g_w50_eln_[8];   /* 0 split points noted, 1 splits emitted, 2 refused (write before), 3 skipped (at the frame end), 4 frames with a split, 5 points over the table */
 static int w50_probe_on(void) { return g_c5_ep >= g_w50_probe_from; }
+static struct { u32 fl, nd, id; u64 ps, vs; } g_n434_m[2048]; static u32 g_n434_k, g_n434_dumps; static u64 g_n434_fl; static void n434_check(void);
+extern void *volatile udr_fring_map; extern unsigned udr_fring_info[2048][3];
 static int w50_xi_probe(u32 xi) { if (!g_ngf_c5_probeps || !xi) return 0; const NgfX *X = &g_c5_x[(xi - 1) & (C5_X_N - 1)]; return X->kind <= 2 && X->ps == g_ngf_c5_probeps; }   /* w50 PSCHUNK (dev) */
 static void w50_shot_report(void); static void w50_sw_parse(const char *q); static u32 g_w50_camcb; static void w50_camcb_x(const NgfX *X); static void w50_shot_cut(u32 shot, u32 flip);   /* w50 SHOT (w50_shot.c) */
 static volatile u32 g_w50_ellk;   /* w50 EARLYLBL-FIX (n182): the split-point table and the first-written position are shared by the submit thread (notes) and the
    execution thread (snapshot at the start of an execution, rebase after the order shift) - one small spin lock, never held across other locks */
+/* REGRESSION GUARD EL: garbage colour targets, early labels. Cause: early-label table full: only the serial of its last point replaced. Fixed: n182. Check lodge_cut before changing this (guards.py). */
 static void w50_el_lk(void) { while (__atomic_exchange_n(&g_w50_ellk, 1, __ATOMIC_ACQUIRE)) { while (__atomic_load_n(&g_w50_ellk, __ATOMIC_RELAXED)) __builtin_ia32_pause(); } }
+/* REGRESSION GUARD EL: garbage colour targets, early labels. Cause: early-label table full: only the serial of its last point replaced. Fixed: n182. Check lodge_cut before changing this (guards.py). */
 static void w50_el_ulk(void) { __atomic_store_n(&g_w50_ellk, 0, __ATOMIC_RELEASE); }
 /* a split point: position in g_c5_ord after the chunk's records + its serial. A full table moves its LAST point to the new position (n182 fix:
    n171-n181 moved only the serial - labels of chunks after that position were completed at it, BEFORE their records were executed) */
+/* REGRESSION GUARD EL: garbage colour targets, early labels. Cause: early-label table full: only the serial of its last point replaced. Fixed: n182. Check lodge_cut before changing this (guards.py). */
 static void w50_el_note(u32 ser) { w50_el_lk(); u32 e = g_w50_eln, cap_ = g_w50_elcap >= 1 && g_w50_elcap <= W50_EL_N ? g_w50_elcap : 8; if (e < cap_) { g_w50_elo[e] = g_c5_nord; g_w50_els[e] = ser; g_w50_eln = e + 1; g_w50_eln_[0]++; } else { g_w50_elo[cap_ - 1] = g_c5_nord; g_w50_els[cap_ - 1] = ser; g_w50_eln_[5]++; } w50_el_ulk(); }   /* submit thread */
+/* REGRESSION GUARD EL: garbage colour targets, early labels. Cause: early-label table full: only the serial of its last point replaced. Fixed: n182. Check lodge_cut before changing this (guards.py). */
 static void w50_el_fwset(u32 k) { w50_el_lk(); if (k < g_w50_elfw) g_w50_elfw = k; w50_el_ulk(); }   /* submit thread (nm_submit): first record with a written span binding */
 /* after an execution of n records (order shifted by n): points of later chunks (noted during the execution) keep their place, rebased; a
    first-written position inside the executed part says nothing about the later records - conservatively 0 (level 3 then writes back at every split) */
@@ -272,6 +322,7 @@ static void c5_unlock(void) { __atomic_store_n(&g_c5_sq, g_c5_sq + 1, __ATOMIC_R
 static int c5_lock_try_ms(u32 ms) { u64 t0 = plat_ticks(), lim = plat_ticks_per_sec() * ms / 1000;
     for (;;) { if (!__atomic_exchange_n(&g_c5_lk, 1, __ATOMIC_ACQUIRE)) return 1; if (plat_ticks() - t0 >= lim) return 0; plat_sleep_ms(1); } }
 static volatile u32 g_w47_rk_rec; static void w47_rk_cnt(u32 r, u64 v);   /* w47 RCACHE: threads recording the counters of a memoised resolution */
+#include "ngf_lim.c"   /* n363: limits ledger (user 25 Dec 16:21) */
 static void c5_cnt(u32 r, u64 v) { __atomic_add_fetch(&g_c5_n[r], v, __ATOMIC_RELAXED); if (g_w47_rk_rec) w47_rk_cnt(r, v); }
 /* ---- P1c-R (--ngf-p1cr, dev, off; bench/agents/w36_feas/P1CR_PLAN.md s2b, R12-R24): C5's own tables and images over a long window.
    Epoch rule (the one the ring and the bulk cache use): a record made in epoch e executes only while e >= g_c5_fep, so an object whose
@@ -381,6 +432,7 @@ static void c5_gw_note(u32 kind, u64 base, u64 bytes, const NshVar *x, u32 rec) 
     u32 i = __atomic_fetch_add(&g_c5_ngw, 1, __ATOMIC_RELAXED); if (i >= C5_GW_N) return;
     C5Gw *e = &g_c5_gw[i]; e->base = base; e->bytes = bytes; e->prog = x->prog < NSH_PROG_N ? g_nsh_prog[x->prog].addr : 0; e->ep = (u32)g_c5_ep; e->rec = rec; e->kind = kind; e->stage = x->stage;
 }
+static u64 g_n432_n;   /* n432: last-writer notes for colour targets 4-7 */
 static void c5_gw_report(void) {
     if (!g_ngf_c5_gwmap) return;
     static const char *const kn[8] = {"", "write, new range seeded from game memory", "write into an existing GPU range", "write OVERLAPPING a GPU range (second copy, seeded from game memory)",
@@ -472,7 +524,12 @@ typedef struct { u64 off; u32 cls, dd, last, pad; } C5Bk;   /* dd = owning g_c5_
 static C5Bk g_c5_bk[C5_BK_N]; static u32 g_c5_nbk; static u64 g_c5_bktop, g_c5_bkpeak;
 static u64 g_c5_bkmin = C5_BK_MIN;   /* w60_183: --ngf-c5-bulk-min */
 static u32 g_c5_bkh[C5_BK_CLS], g_c5_bkt[C5_BK_CLS], g_c5_bkc[C5_BK_CLS], g_c5_bkn[C5_BK_CLS];   /* w60_183: per-class block lists (pad = next + 1), clock cursor, count */
-static u32 c5_bk_cls(u64 b4) { if (b4 > C5_BK_MAX || b4 < g_c5_bkmin) return ~0u; u32 c = 0; while ((g_c5_bkmin << c) < b4) c++; return c < C5_BK_CLS ? c : ~0u; }
+/* n407 PERF (switch 0x7f6; 0x7f7 = with the label points of 0x7f1; experimental): the bulk cache also takes read-only ranges of 16 .. 128 MB. Today such a
+   range goes to the circular part and is uploaded whole at every flip that binds it (Chapter 1: one range of 88 MB, every frame). In a bulk block it is
+   kept across flips under the existing rules: bound again without a new upload only when the write watch saw no write since the copy (WWSKIP) or its
+   bytes hash to the same value; a changed range gets a new copy, as every bulk-class range does. */
+static u64 pf_bkmax(void) { return PF_BULK() ? (u64)(128u << 20) : (u64)C5_BK_MAX; }
+static u32 c5_bk_cls(u64 b4) { if (b4 > pf_bkmax() || b4 < g_c5_bkmin) return ~0u; u32 c = 0; while ((g_c5_bkmin << c) < b4) c++; return c < C5_BK_CLS ? c : ~0u; }
 /* P1c-R R20 (--ngf-p1cr): the bulk classes are re-carved. Blocks tile [C5_PERMR, C5_PERMR + bktop) without gaps; a granule map (granule =
    g_c5_bkmin) holds each block's index + 1 at its first granule, so the blocks can be walked in address order. When a class has neither
    bump space nor a free block (last use < g_c5_fep), the shortest run of adjacent free blocks that covers the request is detached and carved
@@ -494,7 +551,7 @@ static void c5_bk_drop(u32 id) {   /* under c5_lock: block id leaves its owner a
     if (k->dd) { C5Dd *e = &g_c5_dd[k->dd - 1]; if (e->bk == id) { e->bk = 0; e->ep = 0; } }
     g_c5_bkg[(k->off - C5_PERMR) / g_c5_bkmin] = 0; k->dd = 0; k->cls = ~0u; k->pad = 0; g_c5_bkdl[g_c5_nbkdl++] = id;
 }
-static u32 c5_bk_maxcls(void) { u32 c = C5_BK_CLS - 1; while (c && (g_c5_bkmin << c) > C5_BK_MAX) c--; return c; }
+static u32 c5_bk_maxcls(void) { u32 c = C5_BK_CLS - 1; while (c && (g_c5_bkmin << c) > pf_bkmax()) c--; return c; }
 static u32 c5_bk_pieces(u64 g) { u32 n = 0; for (u32 c = c5_bk_maxcls() + 1; c-- > 0 && g; ) while (g >= (1ull << c)) { g -= 1ull << c; n++; } return n; }   /* blocks that tile g granules */
 static u32 c5_bk_recarve(u32 cls) {   /* under c5_lock: a block of class cls made from a run of free blocks (index + 1), 0 none */
     if (g_c5_bkrc[cls] == g_c5_ep + 1) return 0;
@@ -628,6 +685,7 @@ static void w47_wk_cap_l(C5Dd *e, u64 cap) {   /* under c5_lock: slot e now hold
     if (g_w47_wknq >= W47_WK_Q) { w47_wk_n(17, 1); return; }
     w->q = 1; g_w47_wkq[g_w47_wknq++] = (u32)(e - g_c5_dd);
 }
+/* REGRESSION GUARD UI3: stale letters in prompts. Cause: glyph sheet above the re-read limit (1 MB). Fixed: w60_178. Check ep6 before changing this (guards.py). */
 static u64 w47_wk_pre(u64 base, u64 bytes, u32 *rep) {   /* ring offset of the earlier copy, or ~0 = the normal path */
     w47_wk_n(0, 1);
     if (bytes < W47_WK_MIN) { w47_wk_n(10, 1); return ~0ull; }
@@ -925,7 +983,7 @@ static u64 c5_copy_i0(u64 base, u64 bytes, u32 *why, int wr, u32 *rep, u64 *ask)
     u32 bk = 0;
     if (wr) {   /* w60_127: a range the GPU writes stays for the whole window (later frames read it) */
         off = (g_c5_perm + C5_ALIGN - 1) & ~(u64)(C5_ALIGN - 1);
-        if (off + b4 > C5_PERMR) { c5_unlock(); *why = C5R_RING; return ~0ull; }
+        if (off + b4 > C5_KLIM) { c5_unlock(); *why = C5R_RING; return ~0ull; }
         g_c5_perm = off + b4;
     } else if (cls != ~0u && sl && (bk = c5_bk_alloc(cls)) != 0) {   /* w60_176: a bulk block */
         C5Bk *k = &g_c5_bk[bk - 1]; k->dd = (u32)(sl - g_c5_dd) + 1; k->last = (u32)g_c5_ep; off = k->off; c5_cnt(C5R_BKNEW, 1);
@@ -1071,7 +1129,7 @@ static C5Bfw g_bfw[BFW_N]; static u32 g_bfw_i;
    The record's epoch hold (nm_rf_open_l) is taken exactly as the old path takes it; span candidates (cw->na) are unchanged, so submission
    still moves a binding of GPU-written memory to its span. */
 enum { W47_IM_N = 1 << 17, W47_IM_PR = 32, W47_IM_CLS = 17, W47_IM_BKN = 1 << 18, W47_IM_Q = 65536, W47_IM_AQ = 2048, W47_IM_WT = 1 << 20 };
-#define W47_IM_POOL (512ull << 20)
+#define W47_IM_POOL g_n295_impool   /* n295: 512 MB; 256 MB in the low-VRAM profile (pool full -> the old copy path, counted) */
 #define W47_IM_MAXB (16ull << 20)
 enum { W47_IMS_FREE, W47_IMS_SEEN, W47_IMS_PEND, W47_IMS_ARMED, W47_IMS_RET };
 typedef struct { u64 base, bytes, off, cap, arm, h0; u32 st, bk, last, touch, vep, wrs, busy, fails, until, gen, q, pad; } W47Im;
@@ -1219,13 +1277,16 @@ static void w47_im_setup(void) {   /* once, when the C5 ring is created (w47_gd_
         else { wts_lock(); g_w47_imps = ps; wts_unlock(); } }
     if (!why) { g_w47_imbuf = c5_new_id(); if (!g_w47_imbuf) why = "no resource id for the pool buffer"; }
     if (why) { say("w47 IMMUT (--ngf-c5-immut, dev EXPERIMENT): NOT ACTIVE - "); say(why); say(" -> every read-only binding / index range takes the old copy path\n"); return; }
-    UdrBufferCreate pc = {g_w47_imbuf, UDR_BUF_STORAGE | UDR_BUF_UNIFORM | UDR_BUF_INDEX | UDR_BUF_TRANSFER, W47_IM_POOL}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &pc, sizeof pc);
+    UdrBufferCreate pc = {g_w47_imbuf, UDR_BUF_STORAGE | UDR_BUF_UNIFORM | UDR_BUF_INDEX | UDR_BUF_TRANSFER | (g_n295_lv && g_n295_ringsys ? UDR_BUF_SYSPREF : 0), W47_IM_POOL}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &pc, sizeof pc);
     wts_lock(); g_w47_wkon = 1; wts_unlock();   /* (the observer; no reset in progress when it starts) */
     g_w47_imact = 1;
     say("w47 IMMUT (--ngf-c5-immut, dev EXPERIMENT): ACTIVE - read-only UBO / SSBO bindings and index ranges bound again in a later flip get ONE copy in a ");
     say_dec((i64)(W47_IM_POOL >> 20)); say(" MB device-local pool and are bound from it without hashing or copying while the write-tracking service proves no CPU write since the copy and no GPU-written range covers them (arming once per executed frame, one GetWriteWatch per range per flip); CPU-written / GPU-written / no write watch -> old path");
     say(g_w47_imk ? "; CHECK ON (--ngf-c5-immut-check: every verified bind is hashed and compared with its copy, mismatch -> old path, no time saved)\n" : "\n");
 }
+/* REGRESSION GUARD D1b: no dust motes in light shafts. Cause: 61-79 MB pool copy cut at the 16 MB copy size. Fixed: n308. Check lodge_cut before changing this (guards.py). */
+/* REGRESSION GUARD D1c: one-frame flash of foreign texture cards. Cause: texture read at its new pool address before the GPU copy arrived. Fixed: n337. Check lodge_cut before changing this (guards.py). */
+/* REGRESSION GUARD TX1: texture upload torn by a concurrent game write. Cause: content hashed once only. Fixed: n229. Check lodge_cut before changing this (guards.py). */
 static void w47_im_reset(void) {   /* the window reset (ring and C5 tables reset, recording not open): every entry and pool block forgotten */
     if (!g_w47_imact) return;
     w47_im_lock(); h_memset(g_w47_imt, 0, (u64)W47_IM_N * sizeof(W47Im)); g_w47_imnb = 0; g_w47_imtop = 0; g_w47_imfn = 0; g_w47_imnq = 0;
@@ -1234,6 +1295,56 @@ static void w47_im_reset(void) {   /* the window reset (ring and C5 tables reset
 static void w47_im_frame(void);
 static u32 g_w50_fov; static volatile u64 g_w50_fovn;   /* n229 FRESHOVL (--ngf-diag-freshovl, dev): fresh (RAM-snapshot) texture binds over NGF GPU-written ranges */
 static volatile u64 g_w50_fttn;   /* n229 FRESHTOCTOU: fresh uploads whose source bytes changed between the hash and the upload */
+/* n316 MOVE-FOLLOW (dev candidate, 23 Dec; evidence n314d q23u2 / q23u3). The engine moves streamed textures inside its video-memory pool with
+   GPU block copies (CS 0x24f245300, same-index copy src -> dst) and binds the texture at its NEW address in the same frame; on the PS4 nothing
+   ever reads the pool from the CPU. Our fresh-texture path snapshots GAME MEMORY at the bound address: between the moment the copy is RECORDED
+   and the moment it is SUBMITTED (nm_ovl still 0) game memory at the new address still holds the previous occupant -> a foreign texture for
+   exactly one frame (the "paper card" flash: q23u2 flip 4204 stale hash, 4205 correct hash; 6 of 6 logged moves). Rule: the content follows the
+   GPU copy - while a block copy INTO [a, a+n) is recorded but not yet submitted, the bytes are read at the copy's SOURCE address (chain of at
+   most 4 copies, towards older copies only). Nothing is skipped, no draw is changed, no wait is added. Game bytes + our own records only. */
+typedef struct { u64 src, dst, n, fl; } N316Mv; enum { N316_N = 1024 };
+static N316Mv g_n316_mv[N316_N]; static u32 g_n316_i; static const void *g_n316_cw; static u64 g_n316_rb, g_n316_rn, g_n316_wb, g_n316_wn; static volatile u64 g_n316_c[8];
+static volatile u64 g_n318_c[8];   /* n318 counters (declared here: the report above the helpers prints them) */
+static volatile u64 g_n428_c[2]; static volatile u64 g_n337_c[8]; static int w10_gpuw(u64 base);   /* n337 counters; the GPU-written test (defined below) */
+/* REGRESSION GUARD D1c: one-frame flash of foreign texture cards in a run whose direct memory is laid out differently. Cause: the pool block-copy
+   kernel was named by its address (0x24f245300); g103a had every shader 0x5E600000 higher, so no copy was recorded (0 of 15249) and the
+   move-follow, the > 16 MB cap exception and the RMIR exclusion were all off. Fixed: n444 (kernel named by its code). */
+/* n444 (27 Dec 2026, agent GROUND): 1 = the code at this address is the 12-dword block copy (same code hash as n324_sig type 1). The address of the
+   normal layout stays accepted (--ngf-c5-probe-from 886 drops it: validation that the code test alone finds the kernel). */
+static int n444_cpy(u64 code) {
+    static u64 s_k[64]; static u8 s_v[64]; u32 h = (u32)((code >> 8) * 0x9E3779B1u) >> 26; u64 e = __atomic_load_n(&s_k[h], __ATOMIC_ACQUIRE); int v;
+    if (e == code) v = s_v[h];
+    else { v = 0; if (code && nsh_rd_ok(code, 48)) { const u32 *d = (const u32 *)code; if (d[11] == 0xBF810000u) { const u8 *c = (const u8 *)code; u64 x = 0xcbf29ce484222325ull; for (u32 i = 0; i < 48; i++) x = (x ^ c[i]) * 0x100000001b3ull; v = x == 0x9e7c4b6c7eda7041ull; } }
+        s_v[h] = (u8)v; __atomic_store_n(&s_k[h], code, __ATOMIC_RELEASE);
+        if (v || code == 0x24f245300ull) { static u32 s_n; if (__atomic_add_fetch(&s_n, 1, __ATOMIC_RELAXED) <= 8) { u32 nd = 0; u64 hh = 0; n324_sig(code, &nd, &hh); say("  n444 COPYKERNEL at "); say_hex(code); say(v ? " found by its code" : " NOT the expected code"); say(": "); say_dec(nd); say(" dwords, hash "); say_hex(hh); say("\n"); } } }
+    return v || (code == 0x24f245300ull && g_w50_probe_from != 886);
+}
+/* REGRESSION GUARD D1c: one-frame flash of foreign texture cards. Cause: texture read at its new pool address before the GPU copy arrived. Fixed: n337. Check lodge_cut before changing this (guards.py). */
+static void n437_cpy(const void *cw, const void *m, u32 k, u64 rn, u64 wn);   /* n437 (below) */
+static void n316_copy_bind(const void *cw, u64 base, u64 n, int wr) {   /* the two buffer bindings of one block-copy dispatch, at record time */
+    N316Mv lm = {0, 0, 0, 0}; u32 lk = 0;
+    c5_lock();
+    if (g_n316_cw != cw) { g_n316_cw = cw; g_n316_rb = g_n316_rn = g_n316_wb = g_n316_wn = 0; }
+    if (wr) { g_n316_wb = base; g_n316_wn = n; } else { g_n316_rb = base; g_n316_rn = n; }
+    if (g_n316_rb && g_n316_wb) { N316Mv *m = &g_n316_mv[g_n316_i++ & (N316_N - 1)]; m->src = g_n316_rb; m->dst = g_n316_wb; m->n = g_n316_rn < g_n316_wn ? g_n316_rn : g_n316_wn; m->fl = g_ngf_flips; g_n316_cw = 0; g_n316_c[0]++; lm = *m; lk = g_n316_i - 1; }
+    c5_unlock();
+    n437_cpy(cw, &lm, lk, g_n316_rn, g_n316_wn);
+}
+static u64 n316_src(u64 a, u64 n, u32 *hops, int gate) {   /* the address whose game memory holds what the recorded, not yet submitted copies will put at [a, a+n); a itself when none */
+    u32 lim = ~0u; *hops = 0;
+    for (int h = 0; h < 4; h++) { u64 na = 0, fl = g_ngf_flips; u32 at = 0; int part = 0;
+        c5_lock(); u32 top = g_n316_i; if (lim == ~0u) lim = top;
+        for (u32 k = lim; k-- > 0 && top - k <= N316_N; ) { const N316Mv *m = &g_n316_mv[k & (N316_N - 1)];
+            if (!m->n) continue; if (fl - m->fl > 2) break;   /* older copies have been submitted long ago */
+            if (a >= m->dst && a + n <= m->dst + m->n) { na = m->src + (a - m->dst); at = k; break; }
+            if (a < m->dst + m->n && m->dst < a + n) part = 1; }
+        c5_unlock();
+        if (!na) { if (part && gate) { u64 q_ = __atomic_add_fetch(&g_n316_c[4], 1, __ATOMIC_RELAXED); if (q_ <= 8) { say("  n318 partial overlap (not followed): texture at "); say_hex(a); say(" bytes "); say_dec((i64)n); say(" flip "); say_dec((i64)fl); say("\n"); } } break; }
+        if (gate && nm_ovl(a, n)) { __atomic_add_fetch(&g_n316_c[2], 1, __ATOMIC_RELAXED); break; }   /* submitted: game memory at a is (being made) current again */
+        if (!mem_ok(na, n)) { __atomic_add_fetch(&g_n316_c[3], 1, __ATOMIC_RELAXED); break; }
+        a = na; lim = at; (*hops)++; }
+    return a;
+}
 /* n226 LATECAP state (w50_lc_exec below) */
 static u32 g_w50_lc, g_w50_lcser = 1, *g_w50_lcs; static volatile u64 g_w50_lkn[8];   /* 0 batches, 1 spans queried, 2 dirty pages, 3 pages copied again, 4 batches with copies, 5 dirty pages not VALID, 6 query failures, 7 bytes */
 /* audit w7 LATECHK (--ngf-c5-latechk 1|2, dev, OFF; --ngf-c5-latechk-kb K: only ranges <= K KB, 0 = all). Read-only buffer bindings and
@@ -1314,6 +1425,9 @@ static void w50_imat_kick(void) {   /* flip thread: wake the arming thread (an a
     if (!g_w50_imev) { g_w50_imev = CreateEventA(0, 0, 0, 0); if (!g_w50_imev || !CreateThread(0, 1u << 20, (void *)w50_imat_thr, 0, 0, 0)) { g_w50_imat = 0; w47_im_frame(); return; } }
     g_w50_imatn[0]++; if (__atomic_load_n(&g_w50_imbusy, __ATOMIC_ACQUIRE)) g_w50_imatn[2]++; SetEvent(g_w50_imev);
 }
+/* REGRESSION GUARD D1c: one-frame flash of foreign texture cards. Cause: texture read at its new pool address before the GPU copy arrived. Fixed: n337. Check lodge_cut before changing this (guards.py). */
+/* REGRESSION GUARD D10: RS / button prompts flicker. Cause: read bound to another image at the same address. Fixed: n319. Check ep6 before changing this (guards.py). */
+/* REGRESSION GUARD TX1: texture upload torn by a concurrent game write. Cause: content hashed once only. Fixed: n229. Check lodge_cut before changing this (guards.py). */
 static void w47_im_frame(void) {   /* flip thread, once per executed frame: arming queries for the ranges captured since, then the periodic line */
     if (!g_w47_imact) return;
     static u32 sl[W47_IM_AQ], sg[W47_IM_AQ], sr[W47_IM_AQ]; static u64 sb[W47_IM_AQ], sn[W47_IM_AQ], sc[W47_IM_AQ], ok[W47_IM_AQ]; static void *pg[4096];
@@ -1359,6 +1473,12 @@ static void w47_im_frame(void) {   /* flip thread, once per executed frame: armi
     if (g_w47_imk) { say("; CHECK (--ngf-c5-immut-check): compared "); say_dec((i64)c[27]); say(", MISMATCHES "); say_dec((i64)c[28]); say(" (must be 0)"); }
     say(" (flips "); say_dec((i64)nf_); say(", run totals)\n");
     if (g_w50_fov) { say("  n229 FRESHOVL: fresh texture binds over GPU-written memory "); say_dec((i64)g_w50_fovn); say("\n"); }
+    say("  n319 LAST-WRITER IDENTITY: sampled reads switched to the alias written last "); say_dec((i64)g_n319_c[0]); say(", last-written alias did not fit the read "); say_dec((i64)g_n319_c[1]); say(", targets larger than the registry image given their own alias "); say_dec((i64)g_n319_c[2]); say(", reads checked at execution without a record-time alias "); say_dec((i64)g_n319_c[3]); say("\n");
+    say("  n318 MOVE-FOLLOW v2: images moved with their copy "); say_dec((i64)g_n318_c[0]); say(", binds answered from a pin "); say_dec((i64)g_n318_c[2]); say(", pins ended: copy landed "); say_dec((i64)g_n318_c[3]); say(", after 8 flips without landing "); say_dec((i64)g_n318_c[4]); say(", image gone "); say_dec((i64)g_n318_c[5]); say("\n");
+    say("  n428 COPY FOLLOWED ONCE"); say(g_ngf_c5_probeps == 0x880 ? " (OFF, 0x880: counted only)" : ""); say(": lookups that found a copy already followed "); say_dec((i64)g_n428_c[0]); say(", of them with an older image left at the old address (bound for 8 flips before n428) "); say_dec((i64)g_n428_c[1]); say("\n");
+    say("  n337 MOVE-FOLLOW v3: steps back "); say_dec((i64)g_n337_c[0]); say(", image moved at step 1 "); say_dec((i64)g_n337_c[1]); say(", at a later step "); say_dec((i64)g_n337_c[2]); say(", already landed "); say_dec((i64)g_n337_c[3]); say(", bytes read one copy back (CPU memory) "); say_dec((i64)g_n337_c[4]);
+    say(", NOT read: chain longer than one copy "); say_dec((i64)g_n337_c[5]); say(", source GPU-written or write pending "); say_dec((i64)g_n337_c[6]); say(", old key without a usable image "); say_dec((i64)g_n337_c[7]); say("\n");
+    say("  n316 MOVE-FOLLOW: block copies recorded "); say_dec((i64)g_n316_c[0]); say(", hops followed (fresh reads redirected to the copy source) "); say_dec((i64)g_n316_c[1]); say(", new fresh contents created from a redirected read "); say_dec((i64)g_n316_c[5]); say(", copy already submitted (no redirect) "); say_dec((i64)g_n316_c[2]); say(", source unreadable "); say_dec((i64)g_n316_c[3]); say(", partial overlap (no redirect) "); say_dec((i64)g_n316_c[4]); say("\n");
     say("  n229 FRESHTOCTOU: fresh texture uploads whose bytes changed between the key hash and the upload (stored without a key) "); say_dec((i64)g_w50_fttn); say("\n");
     w7_lc_report();   /* audit w7 LATECHK */
     if (g_w50_lc) { say("  n226 LATECAP: batches "); say_dec((i64)g_w50_lkn[0]); say(" (with late copies "); say_dec((i64)g_w50_lkn[4]); say("), spans queried "); say_dec((i64)g_w50_lkn[1]); say(", written pages "); say_dec((i64)g_w50_lkn[2]); say(" (VALID -> copied again "); say_dec((i64)g_w50_lkn[3]); say(", not VALID "); say_dec((i64)g_w50_lkn[5]); say("), query failures "); say_dec((i64)g_w50_lkn[6]); say(", MB "); say_dec((i64)(g_w50_lkn[7] >> 20)); say("\n"); }
@@ -1464,6 +1584,8 @@ static void c5_async_mark(void) {   /* after a history frame's FLUSH (nm_frame_d
     if (g_ngf_mem != 1) { c5_lock(); u32 s = ++g_nm_xser; c5_unlock(); UdrMarker m = {s}; c5_emit_rec(UDR_OP_MARKER, &m, sizeof m); }
     g_c5_aser[g_c5_ep & 63] = __atomic_load_n(&g_nm_xser, __ATOMIC_ACQUIRE);
 }
+/* REGRESSION GUARD D10: RS / button prompts flicker. Cause: read bound to another image at the same address. Fixed: n319. Check ep6 before changing this (guards.py). */
+/* REGRESSION GUARD UI3: stale letters in prompts. Cause: glyph sheet above the re-read limit (1 MB). Fixed: w60_178. Check ep6 before changing this (guards.py). */
 static int c5_async_ok(void) {   /* 1: the previous epoch's executed work has completed on the GPU (bounded wait, Option A) */
     u32 s = g_c5_aser[(g_c5_ep - 1) & 63]; if (!s) return 1;
     if ((int)(udr_marker_done(g_nr_vk) - s) >= 0) { g_c5_agok++; return 1; }
@@ -1472,7 +1594,9 @@ static int c5_async_ok(void) {   /* 1: the previous epoch's executed work has co
     g_c5_agw_ms += (plat_ticks() - t0) * 1000 / plat_ticks_per_sec(); return 1;
 }
 static void w50_rd_note(u64 base, u32 rf, u32 af, u32 aw, u32 ah, u32 rw, u32 rh); static u32 g_c5_nca; static void c5_ca_diag(u64 base, u32 tw, u32 th, u32 tf, u32 got); static void c5_lw_note(u64 base, u32 id); static int c5_lw_has(u64 base); static int c5_dw_has(u64 base); static u32 c5_seed_src(u64 base, u32 a, u32 fmt, u32 w, u32 h); static u32 c5_twin_find(u64 base, u32 tw, u32 th); static u32 c5_calias_find(u64 base, u32 tw, u32 th, u32 tf, u32 *vf); static u32 c5_calias_vol(u64 base, u32 w, u32 h, u32 dd, u32 fmt); static u32 c5_calias_d(u64 base, u32 fmt, u32 w, u32 h, u32 dd); static u32 c5_calias_find2(u64 base, u32 tw, u32 th, u32 tf, u32 *vf, int nolw); static u32 c5_calias(u64 base, u32 fmt, u32 w, u32 h);
-int g_w50_twx; static u64 g_w50_twxn[2];   /* n233 TWINX (--ngf-twin-exec, dev OFF): audit w5 F4 - twin vs storage alias decided at execution (lwexec alternative), not in record order; [0] alternatives made, [1] no free alternative slot */
+/* REGRESSION GUARD N1 (n622, agent GROUND): lit window wall for one frame. Cause: the depth twin / storage-alias pick was made in RECORD order only, so a light pass recorded
+   before this frame's depth prepass sampled the alias with the previous frame's depth. Fixed: the execution-time alternative (n233 TWINX) is ON by default. Check pro_lodge_long flips 2775-2870. */
+int g_w50_twx = 1; static u64 g_w50_twxn[2];   /* n233 TWINX (--ngf-twin-exec, dev OFF): audit w5 F4 - twin vs storage alias decided at execution (lwexec alternative), not in record order; [0] alternatives made, [1] no free alternative slot */
 static u32 w46_tsy_seed(u64 base, u32 a, u32 fmt, u32 sw, u32 sh, u32 tm, u32 pitch); static void w46_tsy_mark(u32 a, int uns); static u32 w46_tsy_newer(u64 base, u32 tw, u32 th, u32 tf); static u32 w46_tsy_pair(u64 base, u32 tw, u32 th, u32 tf);   /* w46_mc5 TWINSYNC */
 static u32 c5_new_id(void);
 /* w60_144 (--ngf-c5-dyntex, dev, default off): a sampled T# that has no NGF image - not a registered surface, e.g. a small texture the
@@ -1486,7 +1610,7 @@ static struct { u64 base, key; u32 id; } g_c5_dt[C5_DT_N]; static u32 g_c5_dtn;
    C5_DTP_N = C5_LEAD + 2 images). New content goes into a pool image whose last use is older than the window (rewritten in place), else a
    new pool image; a key whose images are all unused by the window is evicted (LRU) when the table is full, its images destroyed. A slot
    being written is marked busy (no other thread takes or reads it). Same conversion as c5_dyntex (detile + upload of the game's bytes). */
-enum { C5_DTP_N = 5 };
+enum { C5_DTP_N = 16 };   /* n366: was 5; the interface glyph sheet (1024x512, 0x10075d4900) was refused 22 times in one run because it changed more than 5 times inside the window. Images are made only when needed; ledger site LIM_DYN_FULL */
 typedef struct { u64 base, dkey, vb, hash[C5_DTP_N]; u32 id[C5_DTP_N], last[C5_DTP_N]; u8 busy[C5_DTP_N], pad[3]; u32 n, use; } C5Dtp;
 static C5Dtp *g_c5_dtp; static u32 g_c5_ndtk;
 /* w47 FRESHSKIP (--ngf-c5-freshskip, dev EXPERIMENT, OFF; needs an ACTIVE --ngf-c5-wwskip). P74 (stack, gameplay flips 2750-3000):
@@ -1498,7 +1622,7 @@ static C5Dtp *g_c5_dtp; static u32 g_c5_ndtk;
 
 static u32 g_w47_fsq[W47_WK_Q], g_w47_fsnq; static volatile u64 g_w47_fsc[16];
 static void w47_fs_n(u32 k, u64 v) { __atomic_add_fetch(&g_w47_fsc[k], v, __ATOMIC_RELAXED); }
-static u64 w47_fs_hash(u64 base, u64 src, u64 dk) {
+static u64 w47_fs_hash0(u64 base, u64 src, u64 dk) {
     if (!g_w47_fsd || g_w47_wkfor) return c5_hash((const u8 *)base, src);
     w47_fs_n(0, 1); w47_fs_n(1, src);
     if (src < W47_FS_MIN) { w47_fs_n(4, 1); return c5_hash((const u8 *)base, src); }
@@ -1519,6 +1643,26 @@ static u64 w47_fs_hash(u64 base, u64 src, u64 dk) {
     e->base = base; e->src = src; e->dk = dk; e->hv = hv; e->cap = cap; e->arm = 0;
     if (cap != ~0ull && !e->q) { if (e->skip) e->skip--; else if (g_w47_fsnq < W47_WK_Q) { e->q = 1; g_w47_fsq[g_w47_fsnq++] = (u32)(e - g_w47_fsd); } else w47_fs_n(12, 1); }
     c5_unlock();
+    return hv;
+}
+/* n361 (experiment, 24 Dec): feed T of the resource-version map (shadow; ngf_vmap.c). The pages of the texture are brought up to
+   date in the map first, then the existing mechanism runs unchanged and its answer is what the caller gets. */
+static u64 w47_fs_hash(u64 base, u64 src, u64 dk) {
+    if (!g_vm_h || g_vm_off || (g_ngf_c5_probeps != 0x7e1 && g_ngf_c5_probeps != 0x7e2)) return w47_fs_hash0(base, src, dk);   /* n676: the texture shadow feed only with its switches */
+    int fail = 0; u64 st = vmap_tex_stamp(base, src, &fail);
+    /* n362 (experiment, 24 Dec; --ngf-c5-probe-ps 7e1, with 7e2 every such answer is also hashed and compared): the map decides.
+       When no page of the texture has had a write since the hash the map holds, that hash is the answer and the bytes are not read.
+       Ranges the GPU writes go the old way, as before. Everything else (first sight, a write seen, not watchable) too. */
+    if ((g_ngf_c5_probeps == 0x7e1 || g_ngf_c5_probeps == 0x7e2) && !fail) { u64 mh = 0, lo_ = base & ~4095ull, hi_ = (base + src + 4095) & ~4095ull;
+        c5_lock(); int gw = w47_wk_gpuw_l(lo_, hi_ - lo_); c5_unlock();
+        if (!gw && vmap_tex_take(base, src, dk, st, &mh)) {
+            if (g_ngf_c5_probeps == 0x7e2) { u64 th = c5_hash((const u8 *)base, src); if (th != mh) { vmap_tex_bad(base, src, dk, mh, th, g_ngf_flips); return th; } }
+            return mh; } }
+    u64 s0 = __atomic_load_n(&g_w47_fsc[2], __ATOMIC_RELAXED);
+    u64 hv = w47_fs_hash0(base, src, dk);
+    int sk = __atomic_load_n(&g_w47_fsc[2], __ATOMIC_RELAXED) != s0, ver = 0; u64 tv = hv;
+    if (sk && !fail && vmap_tex_clean(base, src, dk, st) == 0) { g_vt_c[20]++; tv = c5_hash((const u8 *)base, src); ver = 1; }
+    vmap_tex(base, src, dk, hv, tv, sk, ver, st, fail, g_ngf_flips);
     return hv;
 }
 static void w47_fs_frame(void) {   /* flip thread, from w47_wk_frame: arming queries for the texture ranges hashed since the last one */
@@ -1580,15 +1724,167 @@ static void w47_fx_line(void) {   /* C5 frame hook, every 250 flips, cumulative 
     if (g_w47_fxv) { say("; VERIFY: checks "); say_dec((i64)c[3]); say(", MISMATCHES "); say_dec((i64)c[4]); say(" (must be 0)"); }
     say(" (flips "); say_dec((i64)n_); say(")\n");
 }
+/* n318 MOVE-FOLLOW v2 (dev candidate, 23 Dec; evidence n316 q23m2: at flip 4203 the redirect read the right bytes at the source, at 4204 the
+   source address had been overwritten while the new address was already right -> a second, wrong upload = the flash at 4205). The decision no
+   longer rests on game memory at the source: (1) when the texture was bound at its OLD address, its image simply moves with the copy (the slot
+   is handed from the old key to the new key - no bytes are read); (2) only a texture never bound at its old address is read at the copy source
+   (n316 rule); (3) after either, the new key is PINNED to that content until game memory at the new address shows the same hash (the copy has
+   landed) or 8 flips have passed. Nothing is skipped, no draw is changed, no wait is added. */
+typedef struct { u64 base, dk, h, fl; } N318Pin; enum { N318_PINS = 64 };
+static N318Pin g_n318_pin[N318_PINS]; static u32 g_n318_pi;
+/* REGRESSION GUARD D1c: one-frame flash of foreign texture cards. Cause: texture read at its new pool address before the GPU copy arrived. Fixed: n337. Check lodge_cut before changing this (guards.py). */
+static u32 n318_find_l(u64 base, u64 dk) { if (g_w47_fx) return w47_fx_find_l(base, dk); for (u32 i = 0; i < C5_DT_N; i++) { const C5Dtp *e = &g_c5_dtp[i]; if (e->n && e->base == base && e->dkey == dk) return i; } return ~0u; }
+static int n318_pin_get(u64 base, u64 dk, u64 hD, u64 *h) {   /* 1 = pinned to *h (and a slot with that hash exists); 0 = not pinned (a pin whose copy has landed or that is too old is removed) */
+    int r = 0; u64 fl = g_ngf_flips; c5_lock();
+    for (u32 i = 0; i < N318_PINS; i++) { N318Pin *p = &g_n318_pin[i]; if (!p->h || p->base != base || p->dk != dk) continue;
+        if (p->h == hD) { p->h = 0; g_n318_c[3]++; break; }   /* landed */
+        if (fl - p->fl > 8) { p->h = 0; g_n318_c[4]++; break; }   /* never matched: game memory is taken as it is */
+        u32 ei = n318_find_l(base, dk); int have = 0; if (ei != ~0u) { const C5Dtp *e = &g_c5_dtp[ei]; for (u32 j = 0; j < e->n; j++) if (!e->busy[j] && e->id[j] && e->hash[j] == p->h) have = 1; }
+        if (!have) { p->h = 0; g_n318_c[5]++; break; }
+        *h = p->h; r = 1; g_n318_c[2]++; break; }
+    c5_unlock(); return r;
+}
+static void n318_pin_set(u64 base, u64 dk, u64 h) { if (!h) return; c5_lock(); u32 k = ~0u; for (u32 i = 0; i < N318_PINS; i++) if (g_n318_pin[i].base == base && g_n318_pin[i].dk == dk) k = i;
+    if (k == ~0u) k = g_n318_pi++ & (N318_PINS - 1); g_n318_pin[k].base = base; g_n318_pin[k].dk = dk; g_n318_pin[k].h = h; g_n318_pin[k].fl = g_ngf_flips; c5_unlock(); }
+/* REGRESSION GUARD WALK: black / exploding vegetation frames while walking. Cause: one pool copy followed twice. Fixed: n428. Check ch1_path + --stick and lodge_cut before changing this (guards.py). */
+/* n428 (25 Dec 2026, GROUND session 9; D-WALK: black frames / exploding vegetation while walking in Chapter 1). One copy moves a texture ONCE. n318 / n337
+   followed the same copy a second time: flip F = the image goes from the old key to the new key and is pinned; flip F + 1 = the copy has landed, the pin ends,
+   but the copy is still in the list (2 flips) -> the rule looked at the old address again. The right image had left that key, so the newest image LEFT there -
+   an OLDER texture of the same size that once lived at that address - was moved and pinned for 8 flips. Vegetation reads vertex positions from such textures
+   (image_sample in the vertex shader): a foreign one stretches the trees over the whole view -> black exposure. Now the copy a key has followed is
+   remembered (index in the copy list); the same or an older copy is not followed again for that key: game memory at the new address is right from then on.
+   A newer copy into the address is followed as before. Switch 0x880 = the old behaviour (control runs only). */
+typedef struct { u64 base, dk; u32 k, used; } N428Mv; enum { N428_N = 512 };
+static N428Mv g_n428[N428_N]; static u32 g_n428_i;   /* g_n428_c (declared with g_n337_c): 0 copies not followed a second time, 1 of them with another image left at the old address (= wrong pictures before) */
+static void n428_set(u64 base, u64 dk, u32 k) { c5_lock(); u32 q = ~0u; for (u32 i = 0; i < N428_N && q == ~0u; i++) if (g_n428[i].used && g_n428[i].base == base && g_n428[i].dk == dk) q = i;
+    if (q == ~0u) q = g_n428_i++ & (N428_N - 1); g_n428[q].base = base; g_n428[q].dk = dk; g_n428[q].k = k; g_n428[q].used = 1; c5_unlock(); }
+static int n428_done(u64 S, u64 base, u64 dk, u32 k) {   /* 1 = the texture (base, dk) has followed copy k (or a newer one) already */
+    int r = 0; c5_lock(); for (u32 i = 0; i < N428_N; i++) if (g_n428[i].used && g_n428[i].base == base && g_n428[i].dk == dk) { r = (int)(g_n428[i].k - k) >= 0; break; }
+    if (r) { g_n428_c[0]++; u32 es = n318_find_l(S, dk); if (es != ~0u) { const C5Dtp *e = &g_c5_dtp[es]; for (u32 j = 0; j < e->n; j++) if (!e->busy[j] && e->id[j] && e->hash[j]) { g_n428_c[1]++; break; } } }
+    c5_unlock(); return r && g_ngf_c5_probeps != 0x880; }
+/* n337 (23 Dec; evidence n335 q25m2, flips 3600-3605): n335 made the rule run, and showed its weak half. n316_src returns the END of a copy
+   chain; the texture had been bound at the FIRST source (its old pool address), so the "image moves with its copy" step never matched
+   (moved 0 in both runs) and the fallback read bytes at the chain end - at flip 3600 a staging address two copies back whose bytes were
+   no longer the texture's: a foreign content was then PINNED for several flips (cards in 5 frames instead of 1). Now: one copy back at a
+   time, and at each step the image the texture had there moves with it; bytes at a source are read only one copy back and only when that
+   memory is the game's own (not GPU-written, no GPU write pending); otherwise nothing is pinned and the binding is taken as before. */
+/* g_n337_c (declared with g_n318_c): 0 steps back, 1 moved at step 1, 2 moved at a later step, 3 already landed, 4 source read (one copy back, CPU memory), 5 not read: chain longer than one copy, 6 not read: source GPU-written / write pending, 7 old key present but no usable image */
+static u64 n337_hop(u64 a, u64 n, u32 *lim) {   /* one copy back: the source of the newest recorded copy (older than *lim, at most 2 flips old) whose destination holds [a, a+n); a itself when none */
+    u64 na = a, fl = g_ngf_flips; c5_lock(); u32 top = g_n316_i; if (*lim == ~0u) *lim = top;
+    for (u32 k = *lim; k-- > 0 && top - k <= N316_N; ) { const N316Mv *m = &g_n316_mv[k & (N316_N - 1)];
+        if (!m->n) continue; if (fl - m->fl > 2) break;
+        if (a >= m->dst && a + n <= m->dst + m->n) { na = m->src + (a - m->dst); *lim = k; break; } }
+    c5_unlock(); return na; }
+/* REGRESSION GUARD D1d: white menu flash. Cause: a moved texture that straddles two of the pool's 4 MB copy chunks was not followed (one copy had to
+   contain it whole) and was read from game memory before the copies ran. Candidate fix: n438 (validation pending). Check beth_cut_s (particle texture) and lodge_cut before changing this. */
+/* n438 (26 Dec 2026, agent GROUND; zy1049 g89: MISS with two OV rows, both 4 MB). The engine compacts its texture pool in 4 MB chunks through one
+   staging buffer (old -> staging, staging -> new, chunk by chunk). What [a, a+n) will hold after the recorded copies is their COMPOSITION: per byte,
+   the newest copy that covers it, its source taken as of the copies recorded before that one. n438_one applies one copy step to a piece and splits it
+   at copy boundaries; bytes no copy covers stay where they are. Pure function of the record list: no sizes, addresses or scenes. */
+typedef struct { u64 off, len, src; u32 lim, fin; } N438P; enum { N438_N = 32 };
+static int n438_one(N438P *o, u32 *no, u64 off, u64 x, u64 len, u32 lim, u32 *kmax, u32 *age, u32 *hop) {   /* 0 = too many pieces */
+    u64 fl = g_ngf_flips, lo = 0, hi = 0, from = 0; u32 at = 0; int hit = 0;
+    c5_lock(); u32 top = g_n316_i;
+    for (u32 k = lim; k-- > 0 && top - k <= N316_N; ) { const N316Mv *m = &g_n316_mv[k & (N316_N - 1)];
+        if (!m->n) continue; if (fl - m->fl > 2) break;
+        if (x < m->dst + m->n && m->dst < x + len) { lo = x > m->dst ? x : m->dst; hi = x + len < m->dst + m->n ? x + len : m->dst + m->n; from = m->src + (lo - m->dst); at = k; hit = 1; if ((u32)(fl - m->fl) > *age) *age = (u32)(fl - m->fl); break; } }
+    c5_unlock();
+    if (!hit) { if (*no >= N438_N) return 0; o[*no].off = off; o[*no].len = len; o[*no].src = x; o[*no].lim = 0; o[*no].fin = 1; (*no)++; return 1; }
+    if (!*hop || at > *kmax) *kmax = at; (*hop)++;
+    if (lo > x && !n438_one(o, no, off, x, lo - x, at, kmax, age, hop)) return 0;
+    if (*no >= N438_N) return 0; o[*no].off = off + (lo - x); o[*no].len = hi - lo; o[*no].src = from; o[*no].lim = at; o[*no].fin = 0; (*no)++;
+    if (x + len > hi && !n438_one(o, no, off + (hi - x), hi, x + len - hi, at, kmax, age, hop)) return 0;
+    return 1;
+}
+static void n438_free(u8 **p) { free(*p); }
+static volatile u64 g_n438_c[6];   /* 0 followed with >= 2 pieces, 1 composed reads, 2 composed read refused (source GPU-written / pending / old copy), 3 too many pieces */
+static int n318_move(u64 S, u64 D, u64 dk, u64 hD, u64 out, u64 *oh) {   /* 1 = the old key's newest image now belongs to the new key (*oh = its content hash); 2 = game memory at D already holds a content known at S (landed); 0 = the texture was never bound at S */
+    int r = 0; c5_lock();
+    u32 es = n318_find_l(S, dk);
+    if (es != ~0u) { C5Dtp *e = &g_c5_dtp[es]; u32 bj = ~0u;
+        for (u32 j = 0; j < e->n && r == 0; j++) if (!e->busy[j] && e->id[j] && e->hash[j]) { if (e->hash[j] == hD) r = 2; else if (bj == ~0u || e->last[j] > e->last[bj]) bj = j; }
+        if (r == 0 && bj == ~0u) { u64 q_ = __atomic_add_fetch(&g_n337_c[7], 1, __ATOMIC_RELAXED); if (q_ <= 12) { say("  n337 MOVE: old key at "); say_hex(S); say(" has no usable image: slots "); say_dec(e->n); for (u32 j = 0; j < e->n; j++) { say(" [id "); say_hex(e->id[j]); say(" hash "); say_hex(e->hash[j]); say(e->busy[j] ? " BUSY]" : "]"); } say("\n"); } }
+        if (r == 0 && bj != ~0u) { u32 ed = n318_find_l(D, dk);
+            if (ed == ~0u) { for (u32 i = 0; i < C5_DT_N && ed == ~0u; i++) if (!g_c5_dtp[i].n) ed = i;
+                if (ed != ~0u) { C5Dtp *q = &g_c5_dtp[ed]; h_memset(q, 0, sizeof *q); q->base = D; q->dkey = dk; q->vb = out; g_c5_ndtk++; if (g_w47_fx) w47_fx_new_l(D, dk, ed); } }
+            if (ed != ~0u) { C5Dtp *t = &g_c5_dtp[ed]; u32 k = ~0u;
+                for (u32 j = 0; j < t->n && k == ~0u; j++) if (!t->busy[j] && !t->id[j]) k = j;
+                if (k == ~0u && t->n < C5_DTP_N) k = t->n++;
+                if (k != ~0u) { t->id[k] = e->id[bj]; t->hash[k] = e->hash[bj]; t->last[k] = (u32)g_c5_ep; t->busy[k] = 0; t->use = (u32)g_c5_ep; e->id[bj] = 0; e->hash[bj] = 0; *oh = t->hash[k]; r = 1; } } } }
+    c5_unlock(); return r;
+}
+static void ow_tex(u64 base, u64 src) {   /* a content-keyed texture lookup reads game memory [base, base + src) */
+    if (!ow_on()) return;
+    __atomic_add_fetch(&g_ow_t[42], 1, __ATOMIC_RELAXED);
+    if (nm_ovl(base, src)) ow_path(4, src);
+    if (w10_gpuw(base)) ow_path(5, src);
+    { u64 fl = g_ngf_flips, cov = 0, one = 0; u32 np = 0; c5_lock(); u32 top = g_n316_i;
+      for (u32 k = top; k-- > 0 && top - k <= N316_N; ) { const N316Mv *m = &g_n316_mv[k & (N316_N - 1)]; if (!m->n) continue; if (m->fl != fl) break;
+          u64 lo = m->dst > base ? m->dst : base, hi = m->dst + m->n < base + src ? m->dst + m->n : base + src; if (lo >= hi) continue;
+          np++; cov += hi - lo; if (hi - lo == src) one = 1; }
+      c5_unlock();
+      if (np) { u32 cls = one ? 0 : cov >= src ? 1 : 2; __atomic_add_fetch(&g_ow_t[43 + cls], 1, __ATOMIC_RELAXED); if (np > 2) __atomic_add_fetch(&g_ow_t[46], 1, __ATOMIC_RELAXED); } }
+}
+static void n437_miss(const UdrTexDesc *d, u64 src);   /* n437 (below) */
+/* REGRESSION GUARD UI1: missing Sam menu and controls backgrounds. Cause: compressed textures counted 16 times too large against the 16 MB limit. Fixed: n197. Check menu_sam before changing this (guards.py). */
+/* REGRESSION GUARD UI3: stale letters in prompts. Cause: glyph sheet above the re-read limit (1 MB). Fixed: w60_178. Check ep6 before changing this (guards.py). */
+/* REGRESSION GUARD TX1: texture upload torn by a concurrent game write. Cause: content hashed once only. Fixed: n229. Check lodge_cut before changing this (guards.py). */
 static u32 c5_dyntex_p1(const UdrTexDesc *d) {
     UdrMipLevel L[16]; u32 nl = d->nlev > 16 ? 16 : d->nlev; if (!nl) nl = 1;
     udr_mip_chain(d->tile_mode, d->bpe, (int)d->bc, d->w, d->h, d->bc ? (d->pitch + 3) / 4 : d->pitch, d->depth_or_layers, d->is3d, (int)d->pow2pad, nl, L);
     u64 src = 0; for (u32 i = 0; i < nl; i++) if (L[i].offset + L[i].size > src) src = L[i].offset + L[i].size;
-    if (!src || src > (g_ngf_c5_freshmax > 4 ? (u64)g_ngf_c5_freshmax << 20 : (u64)C5_DT_MAX) || !mem_ok(d->base, src)) { c5_cnt(C5R_DYNTF, 1); return 0; }
+    if (!src || src > (g_ngf_c5_freshmax > 4 ? (u64)g_ngf_c5_freshmax << 20 : (u64)C5_DT_MAX) || !mem_ok(d->base, src)) { lim_note(src > (g_ngf_c5_freshmax > 4 ? (u64)g_ngf_c5_freshmax << 20 : (u64)C5_DT_MAX) ? LIM_DYN_BIG : LIM_DYN_RD, d->base, src, g_ngf_c5_freshmax > 4 ? (u64)g_ngf_c5_freshmax << 20 : (u64)C5_DT_MAX); c5_cnt(C5R_DYNTF, 1); return 0; }
     u64 dk = ((u64)d->w * 0x9E3779B97F4A7C15ull) ^ ((u64)d->h << 20) ^ ((u64)d->fmt << 40) ^ ((u64)nl << 50) ^ ((u64)d->tile_mode << 56) ^ ((u64)d->depth_or_layers << 8)
            ^ ((u64)d->pitch * 0xC2B2AE3D27D4EB4Full) ^ ((u64)d->img_type << 36) ^ ((u64)d->bpe << 44);
-    u64 hv = g_w47_fs ? w47_fs_hash(d->base, src, dk) : c5_hash((const u8 *)d->base, src);   /* w47 FRESHSKIP HOOK (--ngf-c5-freshskip, dev, OFF) */
     u64 out = 0; for (u32 i = 0; i < nl; i++) out += (u64)L[i].ew * L[i].eh * L[i].slices * d->bpe / 8;
+    u32 n316h = 0; u64 rb = d->base, hv; int n318m = 0;
+    __attribute__((cleanup(n438_free))) u8 *cbuf_ = 0;   /* n438: composed source bytes */
+    ow_tex(d->base, src);   /* n480 */
+    /* n335 (23 Dec; evidence n332 q25f, flips 3600 to 3602): since n318 the MOVE-FOLLOW rule sat in the branch WITHOUT --ngf-c5-freshskip, and the
+       accepted configuration runs WITH it - so the rule never ran (every run since: "images moved with their copy 0") and the one-frame foreign
+       texture stayed. The hash of game memory at the bound address comes from FRESHSKIP when it is on (same value, cached while it proves the
+       bytes unchanged; GPU-written ranges are always hashed), and the rule runs in both configurations. */
+    { u64 hD = g_w47_fs ? w47_fs_hash(d->base, src, dk) : c5_hash((const u8 *)d->base, src), ph = 0; hv = hD;   /* n318 MOVE-FOLLOW v2 */
+        if (n318_pin_get(d->base, dk, hD, &ph)) { hv = ph; n318m = 1; }   /* the copy has not landed yet: the pinned content stays */
+        else if (g_w50_probe_from != 885) {   /* n438: one copy step at a time over every piece (885 = control: the n337 rule) */
+            N438P pa[N438_N], pb[N438_N]; u32 np = 1, k1_ = 0, age_ = 0, st_ = 0; int done_ = 0, ovf_ = 0;
+            pa[0].off = 0; pa[0].len = src; pa[0].src = d->base; pa[0].lim = g_n316_i; pa[0].fin = 0;
+            for (; st_ < 4 && !done_; ) { u32 no = 0, km = 0, hop = 0;
+                for (u32 i = 0; i < np && !ovf_; i++) { if (pa[i].fin) { if (no < N438_N) pb[no++] = pa[i]; else ovf_ = 1; }
+                    else if (!n438_one(pb, &no, pa[i].off, pa[i].src, pa[i].len, pa[i].lim, &km, &age_, &hop)) ovf_ = 1; }
+                if (ovf_) { __atomic_add_fetch(&g_n438_c[3], 1, __ATOMIC_RELAXED); lim_note(LIM_DYN_RD, d->base, src, N438_N); break; }
+                if (!hop) break;
+                np = no; for (u32 i = 0; i < np; i++) pa[i] = pb[i];
+                u64 S = pa[0].src; int one = 1; for (u32 i = 1; i < np; i++) if (pa[i].src - pa[i].off != S) one = 0;
+                if (!st_++) { k1_ = km; if (n428_done(S, d->base, dk, k1_)) { st_ = 0; break; } }
+                __atomic_add_fetch(&g_n337_c[0], 1, __ATOMIC_RELAXED);
+                if (!one || S == d->base) continue;
+                u64 oh = 0; int mv = n318_move(S, d->base, dk, hD, out, &oh);
+                if (mv == 1) { hv = oh; n318m = 2; n318_pin_set(d->base, dk, oh); n428_set(d->base, dk, k1_); done_ = 1; __atomic_add_fetch(&g_n337_c[st_ > 1 ? 2 : 1], 1, __ATOMIC_RELAXED);
+                    if (np > 1) __atomic_add_fetch(&g_n438_c[0], 1, __ATOMIC_RELAXED);
+                    { u64 q_ = __atomic_add_fetch(&g_n318_c[0], 1, __ATOMIC_RELAXED); if (q_ <= 60 || (np > 1 && g_n438_c[0] <= 200)) { say("  n318 MOVE: texture at "); say_hex(d->base); say(" "); say_dec(d->w); say("x"); say_dec(d->h); say(" keeps the image it had at "); say_hex(S); say(" (step "); say_dec(st_); say(", pieces "); say_dec(np); say(", hash "); say_hex(oh); say("; game memory at the new address now "); say_hex(hD); say(", flip "); say_dec((i64)g_ngf_flips); say(")\n"); } } }
+                else if (mv == 2) { done_ = 1; __atomic_add_fetch(&g_n337_c[3], 1, __ATOMIC_RELAXED); } }
+            if (!done_ && !ovf_ && st_) {   /* the texture was never bound at any source: read what the copies will deliver */
+                int ok = 1; for (u32 i = 0; i < np; i++) if (w10_gpuw(pa[i].src) || nm_ovl(pa[i].src, pa[i].len) || !mem_ok(pa[i].src, pa[i].len)) ok = 0;
+                if (ok && !nm_ovl(d->base, src)) {
+                    if (st_ == 1 && np == 1) { rb = pa[0].src; n318m = 3; }   /* n337: one copy, one piece */
+                    else if (age_ <= 1 && (cbuf_ = (u8 *)malloc((size_t)src)) != 0) { for (u32 i = 0; i < np; i++) mem_copy(cbuf_ + pa[i].off, (const void *)pa[i].src, pa[i].len); rb = (u64)cbuf_; n318m = 4; __atomic_add_fetch(&g_n438_c[1], 1, __ATOMIC_RELAXED); }
+                    if (n318m) { hv = c5_hash((const u8 *)rb, src); n316h = 1; n318_pin_set(d->base, dk, hv); n428_set(d->base, dk, k1_); __atomic_add_fetch(&g_n337_c[4], 1, __ATOMIC_RELAXED); } }
+                if (!n318m) { __atomic_add_fetch(&g_n438_c[2], 1, __ATOMIC_RELAXED); static u32 s_r; if (__atomic_add_fetch(&s_r, 1, __ATOMIC_RELAXED) <= 40) { say("  n438 NOT-FOLLOWED: texture at "); say_hex(d->base); say(" "); say_dec(d->w); say("x"); say_dec(d->h); say(" pieces "); say_dec(np); say(" steps "); say_dec(st_); say(" age "); say_dec(age_); say(" sources ok "); say_dec(ok); say(", flip "); say_dec((i64)g_ngf_flips); say("\n"); } } } }
+        else { u64 a_ = d->base; u32 lim_ = ~0u, st_ = 0, k1_ = 0; int done_ = 0;   /* n337: one copy back at a time */
+            for (; st_ < 4 && !done_; st_++) { u64 s1_ = n337_hop(a_, src, &lim_); if (s1_ == a_) break;
+                if (!st_) { k1_ = lim_; if (n428_done(s1_, d->base, dk, k1_)) break; }   /* n428: this copy has been followed: the texture is the one in game memory now */
+                __atomic_add_fetch(&g_n337_c[0], 1, __ATOMIC_RELAXED);
+                u64 oh = 0; int mv = n318_move(s1_, d->base, dk, hD, out, &oh);
+                if (mv == 1) { hv = oh; n318m = 2; n318_pin_set(d->base, dk, oh); n428_set(d->base, dk, k1_); done_ = 1; __atomic_add_fetch(&g_n337_c[st_ ? 2 : 1], 1, __ATOMIC_RELAXED);
+                    { u64 q_ = __atomic_add_fetch(&g_n318_c[0], 1, __ATOMIC_RELAXED); if (q_ <= 60) { say("  n318 MOVE: texture at "); say_hex(d->base); say(" "); say_dec(d->w); say("x"); say_dec(d->h); say(" keeps the image it had at "); say_hex(s1_); say(" (step "); say_dec(st_ + 1); say(", hash "); say_hex(oh); say("; game memory at the new address now "); say_hex(hD); say(", flip "); say_dec((i64)g_ngf_flips); say(")\n"); } } }
+                else if (mv == 2) { done_ = 1; __atomic_add_fetch(&g_n337_c[3], 1, __ATOMIC_RELAXED); }   /* game memory at the new address already holds a content known at the source */
+                a_ = s1_; }
+            if (!done_ && st_) {   /* never bound at any source of the chain */
+                if (st_ > 1) __atomic_add_fetch(&g_n337_c[5], 1, __ATOMIC_RELAXED);
+                else if (w10_gpuw(a_) || nm_ovl(a_, src) || !mem_ok(a_, src)) __atomic_add_fetch(&g_n337_c[6], 1, __ATOMIC_RELAXED);
+                else if (!nm_ovl(d->base, src)) { rb = a_; hv = c5_hash((const u8 *)rb, src); n318m = 3; n316h = 1; n318_pin_set(d->base, dk, hv); n428_set(d->base, dk, k1_); __atomic_add_fetch(&g_n337_c[4], 1, __ATOMIC_RELAXED); } } } }
+    if (n318m && w50_434() && g_c5_fl >= 245 && g_c5_fl < 300) { static u32 s_mv; if (__atomic_add_fetch(&s_mv, 1, __ATOMIC_RELAXED) <= 1500) { char t[20]; say("  n436 MV flip "); say_dec((i64)g_c5_fl); say(" base "); nsh_hex16(t, d->base); say(t + 4); say(" "); say_dec(d->w); say("x"); say_dec(d->h); say(" mode "); say_dec(n318m); say(" used "); nsh_hex16(t, hv); say(t); say(" newaddr "); nsh_hex16(t, c5_hash((const u8 *)d->base, src)); say(t); say("\n"); } }   /* n436: 1 pinned, 2 image moved with its copy, 3 read at the copy source */
     u32 id = 0, ei = ~0u, sj = ~0u, mk = 0, vid[C5_DTP_N], nv = 0; u64 vb = 0;
     c5_lock();
     u32 ep = (u32)g_c5_ep; u64 fep = g_c5_fep;
@@ -1612,34 +1908,66 @@ static u32 c5_dyntex_p1(const UdrTexDesc *d) {
     for (u32 k = 0; k < nv; k++) c5_p1_retire(vid[k], vb);
     if (nv) c5_cnt(C5R_P1DTEVI, 1);
     if (id) return id;
-    if (sj == ~0u) { c5_cnt(ei == ~0u ? C5R_P1DTFULL : C5R_P1DTBUSY, 1); c5_cnt(C5R_DYNTF, 1); return 0; }
+    if (sj == ~0u) { lim_note(LIM_DYN_FULL, d->base, src, C5_DT_N); c5_cnt(ei == ~0u ? C5R_P1DTFULL : C5R_P1DTBUSY, 1); c5_cnt(C5R_DYNTF, 1); return 0; }
     C5Dtp *e = &g_c5_dtp[ei];   /* slot sj is busy: only this thread touches it, and the key is not evicted while it is */
     u32 nid = mk ? c5_new_id() : e->id[sj];
     u8 *tmp = nid ? (u8 *)malloc((size_t)(out ? out : 1)) : 0;
     if (!tmp) { c5_lock(); e->busy[sj] = 0; if (mk) { e->id[sj] = 0; e->hash[sj] = 0; } c5_unlock(); c5_cnt(C5R_DYNTF, 1); return 0; }
-    u64 h0_ = c5_hash((const u8 *)d->base, src);   /* n229 FRESHTOCTOU: content hash right before the upload reads it */
+    u64 h0_ = c5_hash((const u8 *)rb, src);   /* n229 FRESHTOCTOU: content hash right before the upload reads it */
+    if (rb != d->base) { u64 q_ = __atomic_add_fetch(&g_n316_c[5], 1, __ATOMIC_RELAXED); if (q_ <= 60) { say("  n316 MOVE-FOLLOW: fresh texture at "); say_hex(d->base); say(" "); say_dec(d->w); say("x"); say_dec(d->h); say(" bytes "); say_dec((i64)src); say(" read at the copy source "); say_hex(rb); say(" (hops "); say_dec(n316h); say(", flip "); say_dec((i64)g_ngf_flips); say(") hash "); say_hex(hv); say(" | hash of game memory at the new address now "); say_hex(c5_hash((const u8 *)d->base, src)); say("\n"); } }
+    if (mk && !n318m) n437_miss(d, src);   /* n437 */
     nr_room_wait(out + 4096);
     if (mk) { UdrImageCreate c; h_memset(&c, 0, sizeof c); c.id = nid; c.type = d->img_type; c.format = d->fmt; c.width = d->w; c.height = d->h; c.depth_or_layers = d->depth_or_layers; c.mips = nl;
         c.usage = UDR_USE_SAMPLED | UDR_USE_TRANSFER; nr_emit(UDR_OP_IMAGE_CREATE, &c, sizeof c, 0, 0); }
     for (u32 i = 0; i < nl; i++) {
         u64 lb = (u64)L[i].ew * L[i].eh * L[i].slices * d->bpe / 8, sb = (u64)L[i].ew * L[i].eh * d->bpe / 8; u32 row = (u32)((u64)L[i].ew * d->bpe / 8);
-        udr_detile_level((const void *)(d->base + L[i].offset), L[i].size, tmp, &L[i]);
+        udr_detile_level((const void *)(rb + L[i].offset), L[i].size, tmp, &L[i]);
         u32 lw = d->w >> i, lh = d->h >> i; if (!lw) lw = 1; if (!lh) lh = 1;
         if (d->is3d) { UdrImageWrite iw = {nid, i, 0, 0, 0, 0, lw, lh, L[i].slices, row, lb}; nr_emit(UDR_OP_IMAGE_WRITE, &iw, sizeof iw, tmp, lb); }
         else for (u32 z = 0; z < L[i].slices; z++) { UdrImageWrite iw = {nid, i, z, 0, 0, 0, lw, lh, 1, row, sb}; nr_emit(UDR_OP_IMAGE_WRITE, &iw, sizeof iw, tmp + sb * z, sb); } }
     free(tmp);
-    int torn_ = c5_hash((const u8 *)d->base, src) != h0_ || (!g_w47_fs && h0_ != hv);   /* n229 FRESHTOCTOU: content changed while it was detiled / uploaded */
+    int torn_ = c5_hash((const u8 *)rb, src) != h0_ || (!g_w47_fs && h0_ != hv);   /* n229 FRESHTOCTOU: content changed while it was detiled / uploaded */
     if (torn_) g_w50_fttn++;
     c5_lock(); e->id[sj] = nid; e->hash[sj] = torn_ ? 0 : hv; e->last[sj] = (u32)g_c5_ep; if (e->use < e->last[sj]) e->use = e->last[sj]; e->busy[sj] = 0; c5_unlock();   /* n229: a torn upload is never found again by its old key (hash 0 = no match) */
     if (mk) { c5_p1_vram(out, 1); c5_cnt(C5R_DYNT, 1); } else c5_cnt(C5R_P1DTRW, 1);
     return nid;
 }
+/* REGRESSION GUARD UI1: missing Sam menu and controls backgrounds. Cause: compressed textures counted 16 times too large against the 16 MB limit. Fixed: n197. Check menu_sam before changing this (guards.py). */
+/* REGRESSION GUARD UI3: stale letters in prompts. Cause: glyph sheet above the re-read limit (1 MB). Fixed: w60_178. Check ep6 before changing this (guards.py). */
+static u64 c5_fr_bytes(const UdrTexDesc *d);
+/* n436 TEXLOG (agent GROUND, dev; only with --ngf-c5-probe-from 883 / 884, flips 245..299): every time the image answering a texture (base, size,
+   format) changes, or is seen first, one line with the content hash of game memory at that moment. Record-time only. */
+static u32 n436_tex(const UdrTexDesc *d, u32 id) {
+    if (!w50_434() || g_c5_fl < 245 || g_c5_fl >= 300) return id;
+    static struct { u64 base, k; u32 id; } s_t[4096]; static u32 s_lines;
+    u64 k = ((u64)d->w << 40) ^ ((u64)d->h << 24) ^ (u64)d->fmt ^ 0x8000000000000000ull; u32 q = (u32)(((d->base >> 8) * 0x9E3779B97F4A7C15ull ^ k) >> 52), old = 0; int say_ = 0;
+    c5_lock(); for (u32 i = 0; i < 16; i++) { u32 z = (q + i) & 4095; if (!s_t[z].k) { s_t[z].base = d->base; s_t[z].k = k; s_t[z].id = id; say_ = 1; break; }
+        if (s_t[z].base == d->base && s_t[z].k == k) { if (s_t[z].id != id) { old = s_t[z].id; s_t[z].id = id; say_ = 1; } break; } }
+    if (say_ && s_lines < 4000) s_lines++; else say_ = 0; c5_unlock();
+    if (say_) { u64 n = c5_fr_bytes(d); char t[20]; say("  n436 TEX flip "); say_dec((i64)g_c5_fl); say(" base "); nsh_hex16(t, d->base); say(t + 4); say(" "); say_dec(d->w); say("x"); say_dec(d->h); say(" fmt "); say_dec(d->fmt); say(" lv "); say_dec(d->nlev);
+        say(" id "); say_dec(id); say(" was "); say_dec(old); if (n && n <= (16u << 20) && mem_ok(d->base, n)) { say(" game "); nsh_hex16(t, c5_hash((const u8 *)d->base, n)); say(t); } say("\n"); }
+    return id;
+}
+/* n437 (agent GROUND, dev; only with --ngf-c5-probe-from 883 / 884; record-time log, no GPU or game-state change): every recorded pool block copy of
+   flips 265..299, and for every NOT-followed new upload of a texture >= 256 wide the recorded copies of the last 2 flips that touch its bytes. */
+static void n437_hx(const char *k, u64 v) { char t[20]; nsh_hex16(t, v); say(k); say(t + 4); }
+static void n437_cpy(const void *cw, const void *mv, u32 k, u64 rn, u64 wn) { const N316Mv *m = (const N316Mv *)mv; (void)cw;
+    if (!m->n || !w50_434() || g_c5_fl < 265 || g_c5_fl >= 300) return; static u32 s_l; if (__atomic_add_fetch(&s_l, 1, __ATOMIC_RELAXED) > 3000) return;
+    say("  n437 CPY flip "); say_dec((i64)g_c5_fl); say(" k "); say_dec(k); n437_hx(" src ", m->src); n437_hx(" dst ", m->dst); say(" n "); say_dec((i64)m->n); say(" rn "); say_dec((i64)rn); say(" wn "); say_dec((i64)wn); say("\n"); }
+static void n437_miss(const UdrTexDesc *d, u64 src) {
+    if (!w50_434() || g_c5_fl < 265 || g_c5_fl >= 300 || d->w < 256) return; static u32 s_l; if (__atomic_add_fetch(&s_l, 1, __ATOMIC_RELAXED) > 300) return;
+    N316Mv ov[24]; u32 ok[24], no = 0, tot = 0; u64 fl = g_ngf_flips, a = d->base;
+    c5_lock(); u32 top = g_n316_i; for (u32 k = top; k-- > 0 && top - k <= N316_N; ) { const N316Mv *m = &g_n316_mv[k & (N316_N - 1)]; if (!m->n) continue; if (fl - m->fl > 2) break;
+        if (a < m->dst + m->n && m->dst < a + src) { tot++; if (no < 24) { ov[no] = *m; ok[no] = k; no++; } } } c5_unlock();
+    say("  n437 MISS flip "); say_dec((i64)g_c5_fl); n437_hx(" base ", a); say(" "); say_dec(d->w); say("x"); say_dec(d->h); say(" fmt "); say_dec(d->fmt); say(" bytes "); say_dec((i64)src); say(" top "); say_dec(top); say(" overlapping "); say_dec(tot); say(" dstpend "); say_dec(nm_ovl(a, src)); say(" dstgpuw "); say_dec(w10_gpuw(a)); say("\n");
+    for (u32 i = 0; i < no; i++) { const N316Mv *m = &ov[i]; say("  n437 OV k "); say_dec(ok[i]); say(" age "); say_dec((i64)(fl - m->fl)); n437_hx(" src ", m->src); n437_hx(" dst ", m->dst); say(" n "); say_dec((i64)m->n);
+        say(" contains "); say_dec(a >= m->dst && a + src <= m->dst + m->n); say(" srcpend "); say_dec(nm_ovl(m->src, m->n)); say(" srcgpuw "); say_dec(w10_gpuw(m->src)); say("\n"); } }
 static u32 c5_dyntex(const UdrTexDesc *d) {
-    if (g_ngf_p1cr && g_c5_dtp) return c5_dyntex_p1(d);   /* P1c-R R12 */
+    if (g_ngf_p1cr && g_c5_dtp) return n436_tex(d, c5_dyntex_p1(d));   /* P1c-R R12 */
     UdrMipLevel L[16]; u32 nl = d->nlev > 16 ? 16 : d->nlev; if (!nl) nl = 1;
     udr_mip_chain(d->tile_mode, d->bpe, (int)d->bc, d->w, d->h, d->bc ? (d->pitch + 3) / 4 : d->pitch, d->depth_or_layers, d->is3d, (int)d->pow2pad, nl, L);
     u64 src = 0; for (u32 i = 0; i < nl; i++) if (L[i].offset + L[i].size > src) src = L[i].offset + L[i].size;
-    if (!src || src > (g_ngf_c5_freshmax > 4 ? (u64)g_ngf_c5_freshmax << 20 : (u64)C5_DT_MAX) || !mem_ok(d->base, src)) { c5_cnt(C5R_DYNTF, 1); return 0; }
+    if (!src || src > (g_ngf_c5_freshmax > 4 ? (u64)g_ngf_c5_freshmax << 20 : (u64)C5_DT_MAX) || !mem_ok(d->base, src)) { lim_note(src > (g_ngf_c5_freshmax > 4 ? (u64)g_ngf_c5_freshmax << 20 : (u64)C5_DT_MAX) ? LIM_DYN_BIG : LIM_DYN_RD, d->base, src, g_ngf_c5_freshmax > 4 ? (u64)g_ngf_c5_freshmax << 20 : (u64)C5_DT_MAX); c5_cnt(C5R_DYNTF, 1); return 0; }
     u64 key = c5_hash((const u8 *)d->base, src) ^ ((u64)d->w * 0x9E3779B97F4A7C15ull) ^ ((u64)d->h << 20) ^ ((u64)d->fmt << 40) ^ ((u64)nl << 50) ^ ((u64)d->tile_mode << 56) ^ ((u64)d->depth_or_layers << 8);
     u32 id = 0;
     c5_lock(); for (u32 i = 0; i < g_c5_dtn; i++) if (g_c5_dt[i].base == d->base && g_c5_dt[i].key == key) { id = g_c5_dt[i].id; break; } c5_unlock();
@@ -1726,6 +2054,7 @@ static void w50_pscount_flush(void) {
     say("  w50 PSCOUNT C5 flip "); say_dec((i64)g_w50_pcf); say(" shaders "); say_dec(g_w50_pcu); say(":");
     for (u32 i = 0; i < g_w50_pcu; i++) { say(" "); nsh_hex16(t, g_w50_pcp[i]); say(t + 6); say("x"); say_dec(g_w50_pcn[i]); say("/"); say_dec(g_w50_pcv[i]); }
     say("\n"); g_w50_pcu = 0; }
+/* REGRESSION GUARD UI1: missing Sam menu and controls backgrounds. Cause: compressed textures counted 16 times too large against the 16 MB limit. Fixed: n197. Check menu_sam before changing this (guards.py). */
 static void w50_pscount(u64 ps, u32 cnt) {   /* draws (and vertices / indices) per pixel shader in each executed C5 frame of the window */
     u64 f = g_c5_fl; if (f < g_w50_pca || f >= g_w50_pcb) return;
     if (f != g_w50_pcf) { w50_pscount_flush(); g_w50_pcf = f; }
@@ -1735,6 +2064,7 @@ static u64 g_w50_sps[32]; static u32 g_w50_spn; static u64 g_w50_spc;   /* n198 
 static u32 g_w50_fbc; static u64 g_w50_fbcn;   /* n197 FRESHBCSIZE (--ngf-c5-fresh-bcsize, dev, OFF): the fresh rule's size limit counted a block-compressed
    texture as w x h ELEMENTS of bpe bits (bpe is per 4x4 block for BC): 16 x its real size. Scaleform's 1134x1247 BC3 menu background (1.4 MB) counted
    as 22 MB > the 16 MB limit and stayed the never-uploaded registry image (empty: the missing Sam menu / Controls backgrounds, N78g SFTEX). */
+/* REGRESSION GUARD UI1: missing Sam menu and controls backgrounds. Cause: compressed textures counted 16 times too large against the 16 MB limit. Fixed: n197. Check menu_sam before changing this (guards.py). */
 static u64 c5_fr_bytes(const UdrTexDesc *d) {
     u64 L = d->depth_or_layers ? d->depth_or_layers : 1;
     if (g_w50_fbc && d->bc) { u64 b = (u64)((d->w + 3) / 4) * ((d->h + 3) / 4) * L * d->bpe / 8, o = (u64)d->w * d->h * L * d->bpe / 8;
@@ -1846,6 +2176,7 @@ static void rtrb_bind_note(const u32 *w, u32 dw, u32 type);   /* ngf_rtrb.c (w50
 static struct { u64 base, n; u32 rf, sf, w, h, rw, rh, cs; } g_w50_sx[16]; static volatile u32 g_w50_sxn; static volatile u8 g_w50_sxl;
 static u64 g_w50_nck; static volatile u64 g_w50_opval_n[2]; static volatile u64 g_w50_rf[4]; enum { W50_RB_N = 8192 }; static u64 g_w50_rbb[W50_RB_N]; static u32 g_w50_rbi[W50_RB_N];   /* RTFWD: registry colour image id -> its memory base (set when c5_target picks it) */
 static void w50_rb_set(u32 id, u64 base) { u32 h = (id * 2654435761u) & (W50_RB_N - 1); for (u32 k = 0; k < 64; k++) { u32 j = (h + k) & (W50_RB_N - 1); if (g_w50_rbi[j] == id) { g_w50_rbb[j] = base; return; } if (!g_w50_rbi[j]) { g_w50_rbb[j] = base; g_w50_rbi[j] = id; return; } } }
+/* REGRESSION GUARD DRK: dark / old picture for a frame. Cause: depth forward decided in record order put an old image into the depth twin. Fixed: TWFX (n124). Check lodge_cut before changing this (guards.py). */
 static u64 w50_rb_get(u32 id) { u32 h = (id * 2654435761u) & (W50_RB_N - 1); for (u32 k = 0; k < 64; k++) { u32 j = (h + k) & (W50_RB_N - 1); if (g_w50_rbi[j] == id) return g_w50_rbb[j]; if (!g_w50_rbi[j]) return 0; } return 0; }   /* w50 RTFWD: copied, other format, alias smaller than the pass, no alias entry */
 static int c5_is_alias(u32 id);
 /* audit w8 STORRT (--ngf-c5-stor-rtview, dev, OFF): a 2D level-0 storage-image write whose base is a registered POOL colour target of the
@@ -1868,7 +2199,7 @@ static int g_w8_storrt; static volatile u64 g_w8_storrt_n[3];
    [9] of them main-size, [10] forwards made by the record-order path from a tracked alias, [11] seeds made by TWINSYNC for a tracked alias.
    g_w13_tw (always counted): record-order forwards [0] decided into a main-size twin, [1] made, [2] vetoed by TWFX, [3] (all sizes) decided
    on a record that did not open a pass (never run). */
-static u32 g_w13_daf; static u64 g_w13_n[12]; static volatile u64 g_w13_tw[4];
+static u64 g_n461_st; static u32 g_w13_daf; static u64 g_w13_n[12]; static volatile u64 g_w13_tw[4];
 static void w13_al_note(u32 a, u32 tm, u32 pitch);
 /* audit w8 GEOCNT (always counted, no behaviour): [0] drawIndexOffset draws reading past setIndexBufferSize while --ngf-c5-ibsize is off,
    [1] indices read past the size, [2] indexed quad-list draws drawn as plain triangle lists while --ngf-c5-quadx is off */
@@ -1906,7 +2237,9 @@ static void w50_sx_report(void) {
     if (udr_gpucat) { static const char *const gk[8] = {"other / barriers", "in passes", "uploads", "GPU copies", "clears / fills", "dispatches outside passes", "read-backs / present", "image copies"};
         u64 tot = 0; for (int q = 0; q < 8; q++) tot += udr_gpc_ns[q];
         say("  w50 GPUCAT (--udr-gpucat, dev): GPU ms in the timeline window by kind (command buffers "); say_dec((i64)udr_gpc_cbs); say(", marks lost "); say_dec((i64)udr_gpc_full); say("): total "); say_dec((i64)(tot / 1000000));
-        for (int q = 0; q < 8; q++) { say(" | "); say(gk[q]); say(" "); say_dec((i64)(udr_gpc_ns[q] / 1000000)); } say("\n"); }
+        for (int q = 0; q < 8; q++) { say(" | "); say(gk[q]); say(" "); say_dec((i64)(udr_gpc_ns[q] / 1000000)); } say("\n");
+        { static const char *const ck[6] = {"image copy colour", "image copy depth", "image->buffer depth", "buffer->image depth", "image->buffer colour", "buffer->image colour"}; static const char *const cz[4] = {">=4M", "1080p", "540p", "small"};
+          say("  n409 PERF image copies by kind in the window (kind size: ops, GPU us):"); for (int q = 0; q < 24; q++) if (udr_pfc_n[q]) { say(" | "); say(ck[q / 4]); say(" "); say(cz[q & 3]); say(": "); say_dec((i64)udr_pfc_n[q]); say(", "); say_dec((i64)(udr_pfc_ns[q] / 1000)); } say("\n"); } }
     if (g_w50_ctv) { say("  w50 CTNVERIFY (--ngf-diag-ctnv, dev): CONTAIN hits checked "); say_dec((i64)g_w50_ctvn[0]); say(", RAM changed since the padded copy (stale reuse) "); say_dec((i64)g_w50_ctvn[1]); say(", not checked (entry replaced) "); say_dec((i64)g_w50_ctvn[2]); say(", refused and copied again (mode 2) "); say_dec((i64)g_w50_ctvn[3]); say("\n"); }
     if (g_w50_ctn) { say("  w50 CONTAIN (--ngf-c5-contain, dev): read-only storage bindings bound inside an earlier padded copy of the flip "); say_dec((i64)g_w50_ctnn[0]); say(" ("); say_dec((i64)(g_w50_ctnn[1] >> 20)); say(" MB not copied / hashed), padded copies registered "); say_dec((i64)g_w50_ctnn[2]); say(g_c5_ct ? "\n" : " - NOT ACTIVE (needs the C5 window tables)\n"); }
     if ((g_w50_sp || g_w50_spwb) && g_w50_spt[7]) {   /* n222: also after the SUBPROF window closed */ static const char *const nm[15] = {"tbsync", "pend flush", "list detach", "rf_resolve", "pair class", "ngf_c5_submit", "s2/s4 submit + free", "-", "  of which nm_submit: unmap + wb drain", "wt check", "gc / compact", "span tables per record", "  wt: ranges + dirty query", "wt: sort", "wt: candidates + cuts"}; u64 tus = plat_ticks_per_sec() ? 0 : 0; (void)tus;
@@ -1961,6 +2294,12 @@ static void w50_sx_report(void) {
     w50_rm_report();
     w50_shot_report();   /* w50 SHOT (dev) */
     w1d_report();   /* w1 DIAG (dev): prints nothing when off */
+    if (N420_REC()) {   /* n465 (agent GROUND): light statistics feedback, kept in memory during the run */
+        say("  n465 LSSUM: flip calls recorded "); say_dec((i64)g_n465_n); say(", statistics label writes "); say_dec((i64)g_n465_lbl); say(", of those with NO new statistics landing since the previous label write (stale) "); say_dec((i64)g_n465_stale);
+        say("; new-tag landings by the early path "); say_dec((i64)g_n465_new[0]); say(", by the frame path "); say_dec((i64)g_n465_new[1]); say("; stale at flips:"); for (u32 i = 0; i < g_n465_stale && i < N465_S; i++) { say(" "); say_dec((i64)g_n465_sf[i]); } say("\n");
+        for (u32 i = 0; i < g_n465_n; i++) { const N465R *r = &g_n465_r[i];
+            say("n465 R "); say_dec((i64)r->flip); say(" "); say_dec((i64)r->lights); say(" "); say_dec((i64)r->kept); say(" "); say_dec((i64)r->expect); say(" "); say_dec((i64)r->nz); say(" "); say_dec((i64)r->pixsum); say(" "); say_dec((i64)r->cut);
+            say(" "); say_dec((i64)r->mxtag); say(" "); say_dec((i64)r->stale); say(" "); say_dec((i64)r->lbl); say(" "); say_dec((i64)r->lh); say(" "); say_dec((i64)r->us); { const u32 *p_ = g_n465_p[r->flip & (N465_N - 1)]; say(" P "); say_dec((i64)p_[0]); say(" "); say_dec((i64)p_[1]); say(" "); say_dec((i64)p_[2]); } say("\n"); } }
     if (g_w50_el) { u64 en_ = 0, es_ = 0; if (g_nr_vk) udr_early_stats(g_nr_vk, &en_, &es_);   /* w50 EARLYLBL */
         say("  w50 EARLYLBL (--ngf-early-label, dev, level "); say_dec(g_w50_el); say("): split points noted "); say_dec((i64)g_w50_eln_[0]); say(", splits emitted "); say_dec((i64)g_w50_eln_[1]);
         say(" (frames with a split "); say_dec((i64)g_w50_eln_[4]); say("), refused - game memory written before the point "); say_dec((i64)g_w50_eln_[2]); say(", at the frame end "); say_dec((i64)g_w50_eln_[3]);
@@ -1974,7 +2313,19 @@ static void w50_sx_report(void) {
       say("  n269 UPSTAT upload paths (MB / ops):"); for (u32 k = 0; k < 8; k++) { say(" "); say(nm_[k]); say(" "); say_dec((i64)(udr_upb[k] >> 20)); say(" / "); say_dec((i64)udr_upn[k]); say(k < 7 ? ";" : "\n"); } }
     if (g_w50_fup) { say("  w50 FRESHUP (--ngf-up-fresh, dev): small fresh-ring uploads at the start of their submission "); say_dec((i64)udr_fup_n); say(", submissions carrying them "); say_dec((i64)udr_fup_sub); say(", bytes "); say_dec((i64)udr_fup_bytes); say("\n");
         say("  n269 COPYENG: level "); say_dec((i64)udr_ce_on); say(", transfer family "); say_dec((i64)udr_ce_fam); say(", copy-engine submissions "); say_dec((i64)udr_ce_subs); say(", fallback "); say_dec((i64)udr_ce_fallback); say("\n"); }
+    if PF_LBL() { say("  n407 PERF label points (0x7f1 / 0x7f7): chunks with a CPU-read label noted "); say_dec((i64)g_pf_lbln[0]); say(", label chunks given a point "); say_dec((i64)g_pf_lbln[1]); say(", label chunks without (no point) "); say_dec((i64)g_pf_lbln[2]); say(", table full "); say_dec((i64)g_pf_lbln[3]); say("\n"); }
+    if PF_BULK() say("  n407 PERF bulk classes up to 128 MB (0x7f6 / 0x7f7): ON\n");
+    if (g_ngf_c5_probeps == 0x7fa || g_ngf_c5_probeps == 0x7fb || N420_DZ()) { say(g_ngf_c5_probeps != 0x7fb ? "  n411 PERF depth-copy route (0x7fa): pairs through the full-screen pass " : "  n411 PERF depth-copy route VERIFY (0x7fb, old route kept): pairs through the pass (always 0 here) "); say_dec((i64)udr_dz_n[0]);
+        say(", depth image->buffer without a partner in the batch (old route) "); say_dec((i64)udr_dz_n[1]); say(", format pair not covered (old route) "); say_dec((i64)udr_dz_n[2]); say(", mip / usage / size not covered (old route) "); say_dec((i64)udr_dz_n[3]);
+        say(", pass not possible (old route) "); say_dec((i64)udr_dz_n[4]); say("\n");
+        if (g_ngf_c5_probeps == 0x7fb) { say("  n411 PERF VERIFY: D32F->R32F compares "); say_dec((i64)udr_dz_n[5]); say(" (texels "); say_dec((i64)udr_dz_n[8]); say(") MISMATCHED TEXELS "); say_dec((i64)udr_dz_mis(0));
+            say(" | D16->R16 compares "); say_dec((i64)udr_dz_n[6]); say(" (texels "); say_dec((i64)udr_dz_n[9]); say(") MISMATCHED TEXELS "); say_dec((i64)udr_dz_mis(1)); say(" | pairs not compared "); say_dec((i64)udr_dz_n[7]);
+            say(" | control (pass result against a constant image; must be near its texels): R32F "); say_dec((i64)udr_dz_mis(2)); say(" of "); say_dec((i64)udr_dz_n[10]); say(", R16 "); say_dec((i64)udr_dz_mis(3)); say(" of "); say_dec((i64)udr_dz_n[11]); say("\n"); } }
+    if (g_ngf_c5_probeps == 0x7f8 || g_ngf_c5_probeps == 0x7f9) { say(g_ngf_c5_probeps == 0x7f8 ? "  n408 PERF write-back skip (0x7f8): passes using the rule " : "  n408 PERF write-back skip VERIFY (0x7f9, nothing skipped): passes using the rule "); say_dec((i64)g_pf_wb[10]); say(", rule dropped (old pieces) "); say_dec((i64)g_pf_wb[11]);
+        say(", ranges left out "); say_dec((i64)g_pf_wb[0]); say(" ("); say_dec((i64)(g_pf_wb[1] >> 20)); say(" MB), pieces placed "); say_dec((i64)g_pf_wb[8]); say(", pieces marked skippable "); say_dec((i64)g_pf_wb[2]); say(" ("); say_dec((i64)(g_pf_wb[3] >> 20));
+        say(" MB), marked pages drained "); say_dec((i64)g_pf_wb[4]); say(", flagged changed by the GPU compare "); say_dec((i64)g_pf_wb[5]); say(", not fitting the arena "); say_dec((i64)g_pf_wb[9]); say(", MISMATCHES (marked pages that changed game memory) "); say_dec((i64)g_pf_wb[6]); say(" ("); say_dec((i64)g_pf_wb[7]); say(" bytes)\n"); }
     if (udr_async_readback) { say("  w50 ARB (--ngf-async-readback): image read-backs without a GPU drain "); say_dec((i64)udr_async_rb_n); say("\n"); }
+    say("  n286 TILEPITCH (E6 t143 port: the game's own pitch for linear-aligned level-0 surfaces): surfaces whose pitch was kept "); say_dec((i64)udr_tile_given_n); say(udr_tile_given_pitch ? " (on)\n" : " (OFF: --ngf-tile-roundpitch)\n");
     say("  n280 MKSPLIT (marker after records that followed a FLUSH): markers "); say_dec((i64)udr_mk_stat[0]); say(", found a command buffer recording "); say_dec((i64)udr_mk_stat[1]); say(", split submits "); say_dec((i64)udr_mk_stat[2]); say(", deferred to a pass end "); say_dec((i64)udr_mk_stat[3]); say(udr_mk_split ? " (fix ON)" : " (fix OFF: --ngf-mk-nosplit)"); if (g_n280_inj) { say("; TEST --ngf-mk-inject barriers "); say_dec((i64)g_n280_injn); } say("\n");
     if (udr_opprof_on || g_w50_opw) { u64 tot = 0; for (int i = 0; i < 128; i++) tot += udr_opprof_t[i]; u64 cps = g_ngf_cps ? g_ngf_cps : 1; say("  w50 UDR-OPPROF: backend ms by IR op (whole run; op: ms, records):");
         for (int r = 0; r < 40; r++) { int b = -1; for (int i = 0; i < 128; i++) if (udr_opprof_t[i] && (b < 0 || udr_opprof_t[i] > udr_opprof_t[b])) b = i; if (b < 0) break;
@@ -1992,6 +2343,8 @@ static void w50_sx_report(void) {
     say("  w8 GEOCNT: draws reading past the index buffer size with --ngf-c5-ibsize off (PS4 reads 0) "); say_dec((i64)g_w8_geo_n[0]); say(" ("); say_dec((i64)g_w8_geo_n[1]); say(" indices); indexed quad lists drawn as plain triangle lists (--ngf-c5-quadx off) "); say_dec((i64)g_w8_geo_n[2]); say("; auto quad lists left as triangles "); say_dec((i64)g_c5_n[C5R_QUADF]); say("\n");   /* audit w8 GEOCNT */
     say("  w8 BLENDFMT: colour attachments built with blending asked on a format without blend support "); say_dec((i64)udr_blendfmt_n[0]); say(", built with blending off (--ngf-blend-fmt) "); say_dec((i64)udr_blendfmt_n[1]); say("\n");   /* audit w8 BLENDFMT */
     if (g_w50_dfbk) { say("  w8 DFBKDCL: carried depth / stencil clears into the DFBK snapshot target while it was clean "); say_dec((i64)g_w8_dcl_n[0]); say(", marked dirty (--ngf-c5-dfbk-dcl) "); say_dec((i64)g_w8_dcl_n[1]); say("\n"); }   /* audit w8 DFBKDCL */
+    if (g_ngf_c5_probeps == 0x87b || N468_ON()) { say("  n461 LWX-STORAGE (0x87b / combined): storage bindings left on their alias "); say_dec((i64)g_n461_st); say("\n"); }
+    say("  n432 MRT-LASTWRITER (0x882 = off: "); say(g_ngf_c5_probeps == 0x882 ? "off" : "ON"); say("): notes for colour targets 4-7 "); say_dec((i64)g_n432_n); say("\n");
     say("  w13 HAIRDEPTH: "); say(g_w13_daf == 1 ? "ON" : g_w13_daf == 2 ? "measure" : "off"); say(" - alias->depth forwards "); say_dec((i64)g_w13_n[0]); say(" (main-size "); say_dec((i64)g_w13_n[1]);
     say("), seeds "); say_dec((i64)g_w13_n[2]); say(", refused "); say_dec((i64)(g_w13_n[3] + g_w13_n[4] + g_w13_n[5])); say(" (format / layout / size "); say_dec((i64)g_w13_n[3]); say(", staging "); say_dec((i64)g_w13_n[4]);
     say(", alias not seeded "); say_dec((i64)g_w13_n[5]); say("); record-order forwards superseded "); say_dec((i64)g_w13_n[6]); say(", TWINSYNC seeds skipped (alias current) "); say_dec((i64)g_w13_n[7]);
@@ -2075,6 +2428,12 @@ static void w50_vscb(const NshVar *x, u32 j, const u32 *w) {
 }
 static u64 g_w50_tua[8]; static u32 g_w50_tun; static u32 g_w50_sft_a, g_w50_sft_b;   /* w50 TEXUSE (--ngf-diag-texuse A,B,..., dev, OFF): which shaders sample these texture addresses */
 static int w10_gpuw(u64 base); static int w10_view_compat(u32 a, u32 b);   /* audit w10 BIND (below c5_fmt_view_ok) */
+/* REGRESSION GUARD D1a: square dust / wrong streamed textures. Cause: GPU-written read source above 16 MB marked and the whole pool copy refused. Fixed: n307/n309. Check lodge_cut before changing this (guards.py). */
+/* REGRESSION GUARD D1b: no dust motes in light shafts. Cause: 61-79 MB pool copy cut at the 16 MB copy size. Fixed: n308. Check lodge_cut before changing this (guards.py). */
+/* REGRESSION GUARD C: hair goes dark / dissolves. Cause: hair lists bound at 16 MB instead of 166 / 83 MB; re-opened by n313. Fixed: n489 (0x8d1). Check beth_cut before changing this (guards.py). */
+/* REGRESSION GUARD HD: Hannah see-through hair. Cause: depth forward of the hair merge refused by a missing type check. Fixed: n420 (0x87b). Check beth_cut before changing this (guards.py). */
+/* REGRESSION GUARD H1: hair of Dr Hill / Sam as spikes. Cause: draws fell back to a pipeline with the wrong vertex formats (append counter unresolved). Fixed: n64 (--ngf-shape-unk 1). Check hill_cut before changing this (guards.py). */
+/* REGRESSION GUARD TX1: texture upload torn by a concurrent game write. Cause: content hashed once only. Fixed: n229. Check lodge_cut before changing this (guards.py). */
 static void c5_bind(NgfC5W *cw, const NshVar *x, u32 j, int r, const u32 *w, u32 dw) {
     if (cw->bad) return;
     if (g_w50_tun && w && dw >= 8 && nsh_use_of(x->b_type[j]) != 2) { u64 tb = ((u64)w[0] | ((u64)(w[1] & 0xFF) << 32)) << 8;
@@ -2129,8 +2488,9 @@ static void c5_bind(NgfC5W *cw, const NshVar *x, u32 j, int r, const u32 *w, u32
                 u32 vf = 0, a = mk_ ? c5_calias_find2(d.base, qw_, qh_, d.fmt, &vf, (int)mk_) : c5_calias_find(d.base, d.w, d.h, d.fmt, &vf);
                 if (a && d.base_level) __atomic_add_fetch(&g_w10_bn[mk_ ? 5 : 4], 1, __ATOMIC_RELAXED);
                 if (g_ngf_c5_probeps && cw->ps == g_ngf_c5_probeps) c5_ca_diag(d.base, d.w, d.h, d.fmt, a);   /* w60_167 */
+                if (g_n323_nfb && n323_fb_has(d.base)) n323_who(d.base, cw->ps, 0, 1, cw->cs ? 4u : 0u, 0);   /* n323: who samples a filled image */
                 if (g_ngf_c5_lwexec && g_c5_alt && e.b.id && cw->nb < C5_LB) { u32 v2 = 0, a2 = c5_calias_find2(d.base, qw_, qh_, d.fmt, &v2, 1 | (int)mk_);   /* w60_168 (audit w10 MIPALIAS: same key) */
-                    if (a2 && a2 != e.b.id) { if (rkt) rkt->nc = 1; u32 ix = 0; c5_lock(); { u32 sa = c5_a_take(); if (sa != ~0u) { C5Alt *t = &g_c5_alt[sa]; t->base = d.base; t->ali = a2; t->vf = v2; t->reg = e.b; ix = sa + 1; } } c5_unlock(); cw->alt[cw->nb] = ix; } }
+                    if ((a2 && a2 != e.b.id) || (!a2 && n319_tgt_has(d.base))) { if (rkt) rkt->nc = 1; u32 ix = 0; c5_lock(); { u32 sa = c5_a_take(); if (sa != ~0u) { C5Alt *t = &g_c5_alt[sa]; t->base = d.base; t->ali = a2; t->vf = v2; t->reg = e.b; t->tw = qw_; t->th = qh_; t->tf = d.fmt; t->ex = (mk_ & 2) ? 1 : 0; ix = sa + 1; } } c5_unlock(); cw->alt[cw->nb] = ix; if (!a2) __atomic_add_fetch(&g_n319_c[3], 1, __ATOMIC_RELAXED); } }   /* n319: also a read with no fitting alias yet, at an address that has been a colour target */
                 if (a) { e.b.id = a; e.b.view_format = vf; e.b.base_mip = 0; e.b.mip_count = 1; e.b.base_layer = 0; e.b.layer_count = 1; c5_cnt(C5R_CALS, 1);
                     u32 sz_ = (w[3] & 0xFFF) == 0xFAC ? 0 : (w[3] & 0xFFF); if (sz_ && e.b.swizzle != sz_) { __atomic_add_fetch(&g_w10_bn[8], 1, __ATOMIC_RELAXED); if (g_w10_aliasswz) e.b.swizzle = sz_; } } } }   /* audit w10 ALIASSWZ */
         if (g_ngf_c5_vol && g_c5_nca && dw >= 8 && type != UDR_BIND_SAMPLER && type != UDR_BIND_STORAGE_IMAGE) { UdrTexDesc d;   /* w60_169: a volume written by a dispatch */
@@ -2227,12 +2587,15 @@ static void c5_bind(NgfC5W *cw, const NshVar *x, u32 j, int r, const u32 *w, u32
         if (g_ngf_cefill && dw == 2 && base && bytes) w46_cf_note(cw, cw->nb, base, bytes); /* w46_m9_9 HOOK (one line, --ngf-cefill, dev, OFF) */
         if (!base || !bytes) { c5_cnt(C5R_ZERO, 1); bytes = 0; }
         u64 cap = type == UDR_BIND_UNIFORM_BUFFER ? C5_UBO_CAP : C5_BUF_CAP, dbytes = bytes;
+        if (cw->cs && type == UDR_BIND_STORAGE_BUFFER && base && bytes && n444_cpy(cw->ps)) n316_copy_bind(cw, base, bytes, (x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC)) != 0);   /* n316 MOVE-FOLLOW: source and destination of the pool block copy, at record time */
+        if (w50_434() && cw->cs && cw->ps != 0x24f245300ull && base >= 0x10a0000000ull && base < 0x10c0000000ull && bytes && (x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC)) && g_c5_fl >= 265 && g_c5_fl < 300) { static u32 s_w; if (__atomic_add_fetch(&s_w, 1, __ATOMIC_RELAXED) <= 300) { char t[20]; say("  n437 WR flip "); say_dec((i64)g_c5_fl); nsh_hex16(t, cw->ps); say(" cs "); say(t + 6); nsh_hex16(t, base); say(" base "); say(t + 4); say(" n "); say_dec((i64)bytes); say("\n"); } }   /* n437 */
         int w47ro = 0;   /* F1: a read-only binding above 16 MB of memory the GPU has written: served from the spans at declared size; its RAM copy (not used then) stays 16 MB */
         if (g_w47_full && type == UDR_BIND_STORAGE_BUFFER && bytes > cap) {   /* w47 F1 (--ngf-mem-full, dev, OFF): the declared size is recorded - RAM copy, span mapping and write-back all use it */
             if (dbytes < (1ull << 30)) { cap = dbytes; __atomic_add_fetch(&g_w47_fu[0], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_w47_fu[1], dbytes, __ATOMIC_RELAXED); if (dbytes > g_w47_fu[2]) g_w47_fu[2] = dbytes; w47_fu_seen(base, dbytes, (x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC)) != 0, dw >= 4 ? (w[1] >> 16) & 0x3FFF : 0); }
             else __atomic_add_fetch(&g_w47_fu[3], 1, __ATOMIC_RELAXED);
-            if (cap == dbytes && !(x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC)) && nm_ovl(base, dbytes)) { w47ro = 1; cap = C5_BUF_CAP; __atomic_add_fetch(&g_w47_fr[0], 1, __ATOMIC_RELAXED); } }   /* 1 GB or more: the 31-bit size field cannot hold it - left at 16 MB and REPORTED */
-        if (bytes > cap) { bytes = cap; if (!w47ro) c5_cnt(C5R_CAP, 1); }
+            if (cap == dbytes && !(x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC)) && nm_ovl(base, dbytes)) { w47ro = 1; if (!(cw->cs && n444_cpy(cw->ps))) cap = C5_BUF_CAP;   /* n308 FIX (dev candidate, 22 Dec): the game's pool block-copy shader keeps the FULL RAM copy of a > 16 MB GPU-written source - parts already written back to game memory at submission are completed from it (capped at 16 MB they were lost: the second compaction burst zeroed every streamed texture it moved, e.g. the light-shaft dust texture) */ __atomic_add_fetch(&g_w47_fr[0], 1, __ATOMIC_RELAXED); } }   /* 1 GB or more: the 31-bit size field cannot hold it - left at 16 MB and REPORTED */
+        if (bytes > cap) { bytes = cap; if (!w47ro) { c5_cnt(C5R_CAP, 1); lim_note_p(type == UDR_BIND_UNIFORM_BUFFER ? LIM_UBO : LIM_BUFCUT, base, dbytes, cap, cw->ps); } }
+        if (ow_on() && type == UDR_BIND_STORAGE_BUFFER && dbytes > C5_BUF_CAP && !(x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC))) ow_big(base, dbytes, w47ro ? dbytes : bytes, cw->ps, cw->cs != 0, w47ro);   /* n491 LIMITS */
         u64 nbytes = (g_pt_wx && type == UDR_BIND_STORAGE_BUFFER && dbytes > bytes && dbytes < (1ull << 30)) ? dbytes : bytes;   /* w60_248 wext: the span candidate keeps the declared size (mapped by measurement at submission); the RAM copy stays capped */
         if (w47ro) nbytes = dbytes;   /* F1: the span candidate keeps the declared size */
         if (g_ngf_c5_gwmap && bytes) { if (!g_c5_gw) g_c5_gw = (C5Gw *)calloc(C5_GW_N, sizeof(C5Gw)); int wq = (x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC)) != 0; u32 gk = c5_gw_class(base, bytes, wq);
@@ -2257,9 +2620,9 @@ static void c5_bind(NgfC5W *cw, const NshVar *x, u32 j, int r, const u32 *w, u32
             c5_cnt(C5R_GPUW, 1); b.type = type; b.id = g_c5_ring; b.offset = 0; b.range = C5_ALIGN; cw->src[cw->nb] = 0; cw->srcn[cw->nb] = 0;
             cw->na[cw->nb] = base; cw->nl[cw->nb] = (u32)nbytes | 0x80000000u;
         } else if (bytes && !wq1 && type == UDR_BIND_STORAGE_BUFFER && g_pt_on && x->b_binding[j] < G2S_BIAS_BINDING && !(g_ngf_cefill && dw == 2) && !(g_ngf_c5_vpsnap && x->stage == UDRC_VS && bytes <= 65536)
-                   && !(g_w50_ramvs && g_ngf_c5_probeps && cw->ps == g_ngf_c5_probeps) && w50_rm_want(base, bytes, x->stage == UDRC_CS) && nm_cand(base, bytes, type)) {   /* w50 RMIR: served from the read mirror at submission (no copy, no hash now) */
+                   && !(g_w50_ramvs && g_ngf_c5_probeps && cw->ps == g_ngf_c5_probeps) && !(w47ro && cw->cs && n444_cpy(cw->ps)) /* n313: ONLY the pool block-copy shader's > 16 MB GPU-written source is kept out of RMIR (n307 kept ALL such bindings out - 14 k per run incl. the hair list buffers of the RMIR trio - and lost 3.5 FPS of n303's gain in Chapter 1: 21.2 vs 24.7) */ && w50_rm_want(base, bytes, x->stage == UDRC_CS) && nm_cand(base, bytes, type)) {   /* w50 RMIR: served from the read mirror at submission (no copy, no hash now) */   /* n307 FIX (dev candidate, 22 Dec): a read-only binding above 16 MB of GPU-written memory (w47 F1 'w47ro': RAM copy capped at 16 MB, spans at the declared size - the source of the game's pool defrag block copies) is NEVER RMIR-marked: marked, it was not served at submission and the whole record was DROPPED (ngf_pt.c 'rmb && !sv'): n303 lost 5-6 defrag copies per run -> stale texture memory (cards), n299 (compute not RMIR) lost none */
             b.type = type; b.id = g_c5_ring; b.offset = 0; b.range = C5_ALIGN; cw->src[cw->nb] = 0; cw->srcn[cw->nb] = 0xFFFFFFFFu;
-            cw->na[cw->nb] = base; cw->nl[cw->nb] = (u32)bytes; __atomic_add_fetch(&g_w50_rmn[0], 1, __ATOMIC_RELAXED);   /* (the bytes the copy would hold, not the declared size) */
+            cw->na[cw->nb] = base; cw->nl[cw->nb] = (u32)((OW_DS() && w47ro) ? nbytes : bytes); if (cw->nl[cw->nb] < dbytes) lim_note_p(LIM_BUFMARK, base, dbytes, cw->nl[cw->nb], cw->ps); if (w47ro && OW_CAP()) __atomic_add_fetch(&g_ow_cc[9], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_w50_rmn[0], 1, __ATOMIC_RELAXED);   /* (the bytes the copy would hold, not the declared size) */
         } else {
         int w46ps = g_ngf_c5_vpsnap && bytes && !wq1 && bytes <= 65536 && x->stage == UDRC_VS && (type == UDR_BIND_UNIFORM_BUFFER || type == UDR_BIND_STORAGE_BUFFER);   /* w46_mc4 --ngf-c5-vspal-snap (dev, OFF) */
         if (w46ps) { int sp = nm_cand(base, bytes, type) != 0; u64 nn = __atomic_add_fetch(&g_w46ps_n[0], 1, __ATOMIC_RELAXED); if (sp) __atomic_add_fetch(&g_w46ps_n[1], 1, __ATOMIC_RELAXED);
@@ -2332,7 +2695,8 @@ static void c5_bind(NgfC5W *cw, const NshVar *x, u32 j, int r, const u32 *w, u32
     if (g_w50_dglate && !g_c5_sn && g_c5_bsn && cw->src[cw->nb] && cw->srcn[cw->nb] && cw->srcn[cw->nb] != 0xFFFFFFFFu) { u64 a_ = cw->src[cw->nb], n_ = cw->srcn[cw->nb] < 65536u ? cw->srcn[cw->nb] : 65536u; if (nsh_rd_ok(a_, n_)) cw->sn[cw->nb] = (u32)c5_hash((const u8 *)a_, n_) | 1u; }   /* n254: draw-call hash of a learned-range copy */
     if (g_w50_mfast && !g_w50_ngfw && !g_c5_sn && g_c5_bsn && g_w50_dgxa && cw->src[cw->nb] && cw->srcn[cw->nb] && cw->srcn[cw->nb] != 0xFFFFFFFFu && cw->src[cw->nb] == cw->na[cw->nb]) { u64 a_ = cw->src[cw->nb], n_ = cw->srcn[cw->nb], k_ = a_ | ((n_ & 0xFFFFFFull) << 40), hh_ = ((a_ >> 4) ^ n_ * 0x9E37u) & 65535;   /* n261 MFAST: the draw-call hash of a learned range (whole range, 1 MB cap) */
         if (__atomic_load_n(&g_w50_dgxa[hh_], __ATOMIC_RELAXED) == k_) { u64 hn_ = n_ < (1u << 20) ? n_ : (1u << 20); if (nsh_rd_ok(a_, hn_)) cw->sn[cw->nb] = (u32)c5_hash((const u8 *)a_, hn_) | 1u; } }
-    if (g_w50_dgen && !g_c5_sn && g_c5_bsn && cw->srcn[cw->nb] == 0xFFFFFFFFu && cw->na[cw->nb] && cw->nl[cw->nb]) { u64 a_ = cw->na[cw->nb], n_ = cw->nl[cw->nb] < 65536u ? cw->nl[cw->nb] : 65536u; if (nsh_rd_ok(a_, n_)) cw->sn[cw->nb] = (u32)c5_hash((const u8 *)a_, n_) | 1u; }   /* n249 DGEN compact: the draw-call hash of an RMIR binding */
+    if (OW_ORA() && !g_c5_sn && g_c5_bsn && cw->srcn[cw->nb] == 0xFFFFFFFFu && cw->na[cw->nb] && cw->nl[cw->nb] && cw->nl[cw->nb] <= C5_BUF_CAP) { u64 a_ = cw->na[cw->nb], n_ = cw->nl[cw->nb]; if (nsh_rd_ok(a_, n_)) cw->sn[cw->nb] = ow_hsamp(a_, n_); }   /* n491: whole binding / samples */
+    else if ((g_w50_dgen || OW_ORA()) && !g_c5_sn && g_c5_bsn && cw->srcn[cw->nb] == 0xFFFFFFFFu && cw->na[cw->nb] && cw->nl[cw->nb]) { u64 a_ = cw->na[cw->nb], n_ = cw->nl[cw->nb] < 65536u ? cw->nl[cw->nb] : 65536u; if (nsh_rd_ok(a_, n_)) cw->sn[cw->nb] = (u32)c5_hash((const u8 *)a_, n_) | 1u; }   /* n249 DGEN compact: the draw-call hash of an RMIR binding */
     if (g_c5_sn) { u32 si = __atomic_fetch_add(&g_c5_nsn, 1, __ATOMIC_RELAXED) % C5_SN_N; C5Sn *q = &g_c5_sn[si]; h_memset(q, 0, sizeof *q); q->dw = dw; q->type = type;
         if (nsh_use_of(type) != 2) { for (u32 i = 0; i < dw && i < 28; i++) q->w[i] = w[i]; }
         else { for (u32 i = 0; i < dw && i < 4; i++) q->w[i] = w[i];
@@ -2499,7 +2863,7 @@ static u32 c5_calias_d_p1(u64 base, u32 fmt, u32 w, u32 h, u32 dd) {
     return id;
 }
 static u32 c5_calias_d(u64 base, u32 fmt, u32 w, u32 h, u32 dd);
-static u32 c5_calias(u64 base, u32 fmt, u32 w, u32 h) { return c5_calias_d(base, fmt, w, h, 0); }
+static u32 c5_calias(u64 base, u32 fmt, u32 w, u32 h) { n319_tgt_add(base); return c5_calias_d(base, fmt, w, h, 0); }
 static u32 c5_calias_d(u64 base, u32 fmt, u32 w, u32 h, u32 dd) {   /* dd: w60_169 depth of a 3D alias (0 = 2D) */
     if (g_ngf_p1cr) return c5_calias_d_p1(base, fmt, w, h, dd);   /* P1c-R R14 */
     u32 id = 0;
@@ -2603,6 +2967,7 @@ static u32 c5_calias_find2(u64 base, u32 tw, u32 th, u32 tf, u32 *vf, int nolw) 
     if (!id && inc) c5_cnt(C5R_CALV, 1);
     return id;
 }
+static u32 c5_n636_lw(u64 base, u32 want, u32 cur, u32 vx, u32 vy, u32 tw, u32 th, u32 lim, u32 *w, u32 *h);
 static int c5_target(u64 base, u32 want, u32 *id, u32 *pw, u32 *ph, u32 miss, u32 fmtr, u32 *bad, u32 *have, int *st, u32 tw, u32 th, u32 vx, u32 vy) {
     u32 fmt = 0, w = 0, h = 0; *st = -1;
     int ok = base && ((g_ngf_c5_rtvp || g_ngf_c5_rtfmt) && vx && vy ? ngf_res_rt_image_vp(base, vx, vy, g_ngf_c5_rtfmt ? want : 0, id, &fmt, &w, &h, st) : ngf_res_rt_image(base, id, &fmt, &w, &h, st)); *have = fmt;   /* w46_m9_23 R30 */
@@ -2610,9 +2975,18 @@ static int c5_target(u64 base, u32 want, u32 *id, u32 *pw, u32 *ph, u32 miss, u3
        of the real size: the viewport's extent when it lies inside the padded size (240 x 135 in 256 x 192), else the padded size */
     u32 lim = g_ngf_c5_lwexec ? 129 : 128;   /* w60_168: 2048 typed for 1920 (padding exactly 128) fits */
     int fits = ok && fmt == want && w <= tw && tw - w < lim && h <= th && th - h < lim;   /* w60_141: 128 (N193: 1920x1152 typed for a 1920x1080 surface) */
-    int rtal = 0; if (fits && g_ngf_c5_rtalias && *st >= 3 && ((u32)(*st - 3) >> 3) != 1u) { fits = 0; rtal = 1; c5_cnt(C5R_RTAL, 1); }   /* w60_174: not the pool family -> no colour usage (BEGIN_PASS "not a color image") -> alias */
+    int fromlw = 0;
+    if (base && tw && th && want && vx && vy && (!fits || w != vx || h != vy)) {   /* n636 / n639c (w50 27 Dec): the registry gives no image of the viewport's size (or none that
+                                                       fits). The game keeps 1856 and 1888 wide targets at one address: a draw (vp 1847) then went to the 1888 image - the first in the
+                                                       hash chain, or the largest alias - while the frame's scene and the later read were in the 1856 one. Take the image that last wrote
+                                                       this address when it holds the format and the viewport. */
+        u32 lww = 0, lwh = 0, lw = c5_n636_lw(base, want, fits ? *id : 0, vx, vy, tw, th, lim, &lww, &lwh);
+        if (lw && (!fits || lww != w || lwh != h)) { static volatile u32 s_n; if (__atomic_fetch_add(&s_n, 1, __ATOMIC_RELAXED) < 40) { say("  n636 RT LASTWRITE: base 0x"); char t_[20]; nsh_hex16(t_, base); say(t_); say(" vp "); say_dec(vx); say(" registry "); say_dec(ok ? w : 0); say(fits ? " fits" : " nofit"); say(" -> "); say_dec(lww); say(" flip "); say_dec((i64)g_c5_fl); say("\n"); }
+            *id = lw; w = lww; h = lwh; fmt = want; ok = 1; fits = 1; fromlw = 1; } }
+    int rtal = 0; if (fits && !fromlw && g_ngf_c5_rtalias && *st >= 3 && ((u32)(*st - 3) >> 3) != 1u) { fits = 0; rtal = 1; c5_cnt(C5R_RTAL, 1); }   /* w60_174: not the pool family -> no colour usage (BEGIN_PASS "not a color image") -> alias */
     if (base && tw && th && want && !fits) {
-        u32 aw = tw, ah = th; if (rtal) { aw = w; ah = h; }
+        u32 aw = tw, ah = th; if (rtal && vx && vy && (vx > w || vy > h)) { rtal = 0; __atomic_add_fetch(&g_n319_c[2], 1, __ATOMIC_RELAXED); }   /* n319: the draw is larger than the registry image at this address - not that surface */
+        if (rtal) { aw = w; ah = h; }
         else if (g_ngf_c5_onealias && vx && vy) { u32 bw = 0, bh = 0; c5_lock(); for (u32 i = 0; i < g_c5_nca; i++) { const C5Ca *a = &g_c5_ca[i];   /* w60_181: the target's existing alias */
                 if (a->base == base && a->fmt == want && !a->d && a->w >= vx && a->h >= vy && a->w <= tw && a->h <= th && (u64)a->w * a->h > (u64)bw * bh) { bw = a->w; bh = a->h; } } c5_unlock();
             if (bw) { aw = bw; ah = bh; vx = vy = 0; c5_cnt(C5R_ONEAL, 1); } }   /* w60_177: a moved registry target keeps the registry image's size (N284: 0x10089b8000 got 2624x1216 AND 2624x1214 aliases; T#s sample 2624x1216) */
@@ -2662,6 +3036,14 @@ static void c5_im_note(u32 id, u32 fmt, u32 w, u32 h) {
     c5_unlock();
 }
 static C5Im *c5_im_get(u32 id) { for (u32 i = 0; i < g_c5_nim; i++) if (g_c5_im[i].id == id) return &g_c5_im[i]; return 0; }
+/* n636: the image that last wrote base, when it is not cur, holds format want and covers vx x vy inside the padded size */
+static u32 c5_n636_lw(u64 base, u32 want, u32 cur, u32 vx, u32 vy, u32 tw, u32 th, u32 lim, u32 *w, u32 *h) {
+    u32 lw = 0; c5_lock();
+    for (u32 i = 0; i < g_c5_nlw; i++) if (g_c5_lw[i].base == base) { if (c5_live(base, &g_c5_lw[i].seq)) lw = g_c5_lw[i].id; break; }
+    if (lw && lw != cur) { const C5Im *q = c5_im_get(lw); if (q && q->fmt == want && q->w >= vx && q->h >= vy && q->w <= tw && tw - q->w < lim && q->h <= th && th - q->h < lim) { *w = q->w; *h = q->h; } else lw = 0; }
+    else lw = 0;
+    c5_unlock(); return lw;
+}
 static u32 c5_seed_src_p1(u64 base, u32 a, u32 fmt, u32 w, u32 h) {   /* P1c-R: c5_seed_src with the image table read under the lock; the source's last use stamped */
     u32 lw = 0; int ok = 0; C5Im m; h_memset(&m, 0, sizeof m);
     c5_lock(); for (u32 i = 0; i < g_c5_nlw; i++) if (g_c5_lw[i].base == base) { lw = g_c5_lw[i].id; break; }
@@ -2673,6 +3055,7 @@ static u32 c5_seed_src_p1(u64 base, u32 a, u32 fmt, u32 w, u32 h) {   /* P1c-R: 
     c5_cnt(C5R_SEED, 1); return lw;
 }
 /* w60_161: the image that last wrote base (registry target or alias), when it is not alias a and holds the same format at >= w x h */
+/* REGRESSION GUARD SH1: shadow atlas not copied back. Cause: staging size assumed 4 bytes per texel for 2-byte depth. Fixed: n234. Check lodge_cut before changing this (guards.py). */
 static u32 c5_seed_src(u64 base, u32 a, u32 fmt, u32 w, u32 h) {
     if (g_ngf_p1cr) return c5_seed_src_p1(base, a, fmt, w, h);   /* P1c-R R18 */
     u32 lw = 0; c5_lock(); for (u32 i = 0; i < g_c5_nlw; i++) if (g_c5_lw[i].base == base) { lw = g_c5_lw[i].id; break; } c5_unlock();
@@ -2759,6 +3142,7 @@ static u32 c5_twin(u64 base, u32 fmt, u32 w, u32 h, u32 rid, u32 rfmt, u32 rw, u
     return id;
 }
 /* w60_156: the depth twin at this base (it holds the depth the game rendered this frame) */
+/* REGRESSION GUARD DRK: dark / old picture for a frame. Cause: depth forward decided in record order put an old image into the depth twin. Fixed: TWFX (n124). Check lodge_cut before changing this (guards.py). */
 static u32 c5_twin_find(u64 base, u32 tw, u32 th) {
     u32 id = 0; c5_lock();
     for (u32 i = 0; i < g_c5_ntw; i++) { const C5Tw *t = &g_c5_tw[i]; if (t->base != base) continue;   /* w60_157: also when a registered RT image exists (its sampled T# may not resolve to it: N226) */
@@ -2778,15 +3162,17 @@ static void w46_tsy_dlay(u64 base, u32 tm, u32 pitch) {   /* record side: the de
     g_w46_dl[i].base = base; g_w46_dl[i].tm = tm; g_w46_dl[i].pitch = pitch; c5_unlock(); }
 static void w46_tsy_mark(u32 a, int uns) {   /* uns = 1: alias a was written without a seed (holds only that write) */
     c5_lock(); int f = -1; for (u32 i = 0; i < 32; i++) { if (g_w46_uns[i] == a) { if (!uns) g_w46_uns[i] = 0; c5_unlock(); return; } if (f < 0 && !g_w46_uns[i]) f = (int)i; }
-    if (uns) g_w46_uns[f >= 0 ? (u32)f : (a & 31)] = a; c5_unlock(); }
+    if (uns) g_w46_uns[f >= 0 ? (u32)f : (a & 31)] = a; c5_unlock(); if (uns && f < 0) lim_note(LIM_UNS, a, 33, 32); }
 static int w46_tsy_unsynced(u32 a) { int r = 0; c5_lock(); for (u32 i = 0; i < 32; i++) if (g_w46_uns[i] == a) { r = 1; break; } c5_unlock(); return r; }
 /* n234 D16STG (audit w2 D16STG; --ngf-c5-d16stg, dev, OFF): the staging-size test of the twin copies assumed 4 bytes per texel; a D16 /
    D16S8 twin copies 2 (op_image_to_buffer), so the 4096x3072 D16 shadow atlas (24 MiB) fits. 1 = too big (refused). Counter: copies let
    through only by the 2-byte size (g_n234_d16stg_n, ngf_shader.c). */
+/* REGRESSION GUARD SH1: shadow atlas not copied back. Cause: staging size assumed 4 bytes per texel for 2-byte depth. Fixed: n234. Check lodge_cut before changing this (guards.py). */
 static int c5_stg_over(u64 texels, int d16) {
     if (texels * 4 <= C5_STAGE_BYTES) return 0;
     if (g_ngf_c5_d16stg && d16 && texels * 2 <= C5_STAGE_BYTES) { __atomic_add_fetch(&g_n234_d16stg_n, 1, __ATOMIC_RELAXED); return 0; }
     return 1; }
+/* REGRESSION GUARD SH1: shadow atlas not copied back. Cause: staging size assumed 4 bytes per texel for 2-byte depth. Fixed: n234. Check lodge_cut before changing this (guards.py). */
 static u32 w46_tsy_seed(u64 base, u32 a, u32 fmt, u32 sw, u32 sh, u32 tm, u32 pitch) {   /* twin id to seed alias a from, 0 = none */
     u32 lw = 0, tid = 0, tf = 0, tw = 0, th = 0, dtm = ~0u, dp = 0; int dl = 0;
     c5_lock();
@@ -2838,6 +3224,7 @@ static void w46_twd_use(u32 fl) {   /* every 25 flips (execution side) */
 static void w46_twd_pe(void) {   /* c5_pass_rb: one pass ended (execution side) */
     u32 fl = (u32)g_c5_fl; if (fl != g_w46_twd_pfl) { g_w46_twd_pfl = fl; g_w46_twd_pc = 0; if (g_w46_twd_on && fl % 25 == 0) w46_twd_use(fl); if (g_ngf_c5_tsy && fl % 25 == 0) w46_tsy_use(fl); } g_w46_twd_pc++; }
 static u32 w46_twd_pass(void) { return (u32)g_c5_fl == g_w46_twd_pfl ? g_w46_twd_pc + 1 : 1; }
+/* REGRESSION GUARD SH1: shadow atlas not copied back. Cause: staging size assumed 4 bytes per texel for 2-byte depth. Fixed: n234. Check lodge_cut before changing this (guards.py). */
 static void c5_twin_back_p1(u32 dep) {   /* P1c-R R19: c5_twin_back with the sampled image resolved from the registry at copy time (not frozen at creation) */
     C5Tw t; h_memset(&t, 0, sizeof t); int got = 0;
     c5_lock(); for (u32 i = 0; i < g_c5_ntw; i++) if (g_c5_tw[i].id == dep) { t = g_c5_tw[i]; got = 1; break; } c5_unlock();
@@ -2847,7 +3234,7 @@ static void c5_twin_back_p1(u32 dep) {   /* P1c-R R19: c5_twin_back with the sam
     int d16 = t.fmt == UDR_FMT_D16_UNORM || t.fmt == UDR_FMT_D16_UNORM_S8_UINT;
     int okf = rid && (d16 ? rfmt == UDR_FMT_R16_UNORM : rfmt == UDR_FMT_R32_FLOAT);
     u32 w = t.w < rw ? t.w : rw, h = t.h < rh ? t.h : rh;
-    if (!okf || !w || !h || c5_stg_over((u64)w * h, d16)) { c5_cnt(C5R_TWNOBK, 1); return; }   /* n234 D16STG (audit w2 D16STG) */
+    if (!okf || !w || !h || c5_stg_over((u64)w * h, d16)) { lim_note(!rid ? LIM_TWB_NOIMG : !okf ? LIM_TWB_FMT : LIM_TWB_BIG, t.base, !rid ? 0 : !okf ? rfmt : (u64)w * h * (d16 ? 2 : 4), C5_STAGE_BYTES); c5_cnt(C5R_TWNOBK, 1); return; }   /* n234 D16STG (audit w2 D16STG) */
     UdrImageToBuffer a; h_memset(&a, 0, sizeof a); a.image = dep; a.buffer = g_c5_stage; a.w = w; a.h = h; a.row_texels = w;
     { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); }
     c5_emit_rec(UDR_OP_IMAGE_TO_BUFFER, &a, sizeof a);
@@ -2866,7 +3253,7 @@ static void c5_twin_back(u32 dep) {
     int d16 = t->fmt == UDR_FMT_D16_UNORM || t->fmt == UDR_FMT_D16_UNORM_S8_UINT;
     int okf = t->rid && (d16 ? t->rfmt == UDR_FMT_R16_UNORM : t->rfmt == UDR_FMT_R32_FLOAT);
     u32 w = t->w < t->rw ? t->w : t->rw, h = t->h < t->rh ? t->h : t->rh;
-    if (!okf || !w || !h || c5_stg_over((u64)w * h, d16)) { c5_cnt(C5R_TWNOBK, 1); return; }   /* n234 D16STG (audit w2 D16STG) */
+    if (!okf || !w || !h || c5_stg_over((u64)w * h, d16)) { lim_note(!t->rid ? LIM_TWB_NOIMG : !okf ? LIM_TWB_FMT : LIM_TWB_BIG, t->base, (u64)w * h * (d16 ? 2 : 4), C5_STAGE_BYTES); c5_cnt(C5R_TWNOBK, 1); return; }   /* n234 D16STG (audit w2 D16STG) */
     UdrImageToBuffer a; h_memset(&a, 0, sizeof a); a.image = dep; a.buffer = g_c5_stage; a.w = w; a.h = h; a.row_texels = w;
     { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); }   /* w60_200 (P1c): the pass's depth writes (storeOp) complete before the copy reads them (N352 SYNC-HAZARD-READ-AFTER-WRITE) */
     c5_emit_rec(UDR_OP_IMAGE_TO_BUFFER, &a, sizeof a);
@@ -2895,7 +3282,7 @@ static u32 c5_twin_fbk(u32 dep) {   /* outside a pass: twin depth -> its registe
 }
 static void c5_bfw_emit(u32 q) {   /* w46_m9_28 R29 (--ngf-c5-buf-fwd): execution side, outside a pass, after the dispatch and its barrier */
     const C5Bfw *f = &g_bfw[q & (BFW_N - 1)]; u64 need = (u64)f->w * f->h * f->tb;
-    if (!g_c5_stage || !f->img || !need || need > C5_STAGE_BYTES) { g_bfw_n[3]++; return; }
+    if (!g_c5_stage || !f->img || !need || need > C5_STAGE_BYTES) { lim_note(LIM_BFW, f->a, need, C5_STAGE_BYTES); g_bfw_n[3]++; return; }
     for (u64 lo = f->a; lo < f->a + need; ) { u64 se = ((lo >> NM_SH) + 1) << NM_SH, hi = f->a + need < se ? f->a + need : se;
         UdrBufferCopy bc; h_memset(&bc, 0, sizeof bc); bc.src = g_c5_ring; bc.dst = g_c5_stage; bc.src_offset = f->so[(lo >> NM_SH) - (f->a >> NM_SH)] + (lo & (NM_SPAN - 1)); bc.dst_offset = lo - f->a; bc.bytes = hi - lo;
         c5_emit_rec(UDR_OP_BUFFER_COPY, &bc, sizeof bc); lo = hi; }
@@ -2926,6 +3313,7 @@ static int c5_img_info(u32 id, u32 *fmt, u32 *w, u32 *h) {
    against the same memory as D32). At record time: when X->dep is a twin and the image that last wrote its base is not the twin
    (R32_FLOAT for D32 / D32S8, R16_UNORM for D16), that image is the source; the twin becomes the base's last writer. At execution,
    before the pass begins: source -> staging buffer -> the twin's depth aspect. Core Vulkan copies (cross-vendor). */
+/* REGRESSION GUARD DRK: dark / old picture for a frame. Cause: depth forward decided in record order put an old image into the depth twin. Fixed: TWFX (n124). Check lodge_cut before changing this (guards.py). */
 static u32 c5_twf(u64 base, u32 dep) {
     if (!g_ngf_c5_twinfwd || !base || !dep) return 0;
     const C5Tw *t = 0; c5_lock(); for (u32 i = 0; i < g_c5_ntw; i++) if (g_c5_tw[i].id == dep) { t = &g_c5_tw[i]; break; }
@@ -2944,7 +3332,7 @@ static u32 c5_twf(u64 base, u32 dep) {
         if (ref) return 0; }
     if (g_ngf_c5_tsy && w46_tsy_unsynced(lw)) { __atomic_add_fetch(&g_w46_tsy_n[6], 1, __ATOMIC_RELAXED); return 0; }   /* w46_mc5 TWINSYNC: an alias written without a seed would overwrite the whole twin */
     u32 mf = 0, mw = 0, mh = 0; int ok = c5_img_info(lw, &mf, &mw, &mh); int d16 = t->fmt == UDR_FMT_D16_UNORM || t->fmt == UDR_FMT_D16_UNORM_S8_UINT;
-    if (!ok || mf != (d16 ? UDR_FMT_R16_UNORM : UDR_FMT_R32_FLOAT) || !mw || !mh) { c5_cnt(C5R_TWFWDX, 1);
+    if (!ok || mf != (d16 ? UDR_FMT_R16_UNORM : UDR_FMT_R32_FLOAT) || !mw || !mh) { lim_note(LIM_TWF_FMT, t->base, mf, 0); c5_cnt(C5R_TWFWDX, 1);
         static volatile u32 s_n; if (__atomic_add_fetch(&s_n, 1, __ATOMIC_RELAXED) <= 4) { say("  w60_211 twin-fwd refused: twin "); say_dec((i64)dep); say(" fmt "); say_dec((i64)t->fmt); say(" "); say_dec((i64)t->w); say("x"); say_dec((i64)t->h); say(", last writer "); say_dec((i64)lw); say(ok ? " fmt " : " (unknown image)"); if (ok) { say_dec((i64)mf); say(" "); say_dec((i64)mw); say("x"); say_dec((i64)mh); } say("\n"); }
         return 0; }
     if (tww >= 1280) __atomic_add_fetch(&g_w13_tw[0], 1, __ATOMIC_RELAXED);   /* audit w13 HAIRDEPTH: a record-order forward into a main-size twin */
@@ -2982,6 +3370,7 @@ static int w47_tl_ref(const NgfX *X, u32 rid) {   /* does this record use image 
     return 0;
 }
 static int w50_twf_ok(const NgfX *X);
+/* REGRESSION GUARD DRK: dark / old picture for a frame. Cause: depth forward decided in record order put an old image into the depth twin. Fixed: TWFX (n124). Check lodge_cut before changing this (guards.py). */
 static int w47_tl_ref2(const NgfX *X, const W47Tl *e) {   /* + a record that writes INTO the owed twin before its pass (twin-fwd / seed) */
     if (w47_tl_ref(X, e->rid)) return 1; if (X->twf && X->dep == e->dep && w50_twf_ok(X)) return 1;
     for (u32 i = 0; i < X->nsd && i < 2; i++) if (X->sdd[i] == e->dep || X->sds[i] == e->dep) return 1; return 0; }
@@ -3010,7 +3399,7 @@ static void c5_twin_fwd(u32 src, u32 dep) {   /* execution side, outside a pass 
     const C5Tw *t = 0; c5_lock(); for (u32 i = 0; i < g_c5_ntw; i++) if (g_c5_tw[i].id == dep) { t = &g_c5_tw[i]; break; } c5_unlock();
     u32 mf = 0, mw = 0, mh = 0; if (!t || !c5_img_info(src, &mf, &mw, &mh)) return;
     u32 w = t->w < mw ? t->w : mw, h = t->h < mh ? t->h : mh;
-    if (!w || !h || c5_stg_over((u64)w * h, t->fmt == UDR_FMT_D16_UNORM || t->fmt == UDR_FMT_D16_UNORM_S8_UINT)) { c5_cnt(C5R_TWFWDX, 1); return; }   /* n234 D16STG (audit w2 D16STG) */
+    if (!w || !h || c5_stg_over((u64)w * h, t->fmt == UDR_FMT_D16_UNORM || t->fmt == UDR_FMT_D16_UNORM_S8_UINT)) { lim_note(LIM_TWF_BIG, t->base, (u64)w * h * 4, C5_STAGE_BYTES); c5_cnt(C5R_TWFWDX, 1); return; }   /* n234 D16STG (audit w2 D16STG) */
     UdrImageToBuffer a; h_memset(&a, 0, sizeof a); a.image = src; a.buffer = g_c5_stage; a.w = w; a.h = h; a.row_texels = w;
     { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); }
     c5_emit_rec(UDR_OP_IMAGE_TO_BUFFER, &a, sizeof a);
@@ -3087,9 +3476,24 @@ static void w13_miss(const NgfX *X) {   /* measurement (both modes; ON should ke
     u32 m = w13_used(X); if (!m) return;
     for (u32 i = 0; i < g_w13_ne; i++) if (m >> i & 1) { g_w13_n[8]++; if (g_w13_e[i].tw >= 1280) g_w13_n[9]++; g_w13_e[i].pend = 0; }
 }
+/* n492 DT (diagnostic, 0x8dx / 0x8ex with --ngf-c5-probe-from N, flips N..N+649): the execution-order story of the main-size depth twin and its storage alias, one line per event:
+   P first draw of a pass on the twin (ps, writes depth 1/0), C clear, D dispatch that writes the alias, S seed from the twin, F forward alias -> twin. ep = the epoch the record was made in. */
+static u64 g_n492_drop;
+static int dt_on(void) { return N484_OW() && g_w50_probe_from && g_c5_fl >= g_w50_probe_from && g_c5_fl < g_w50_probe_from + 650; }
+static void dt_say(const char *ev, const NgfX *X, u32 img) { say("n492 DT flip "); say_dec((i64)g_c5_fl); say(" ep "); say_dec((i64)X->ep); say(ev); say_dec((i64)img); say(" "); say_hex(X->kind == 4 ? X->n324_cs : X->ps); say("\n"); }
+static int dt_dep(u32 dep) { if (!dep) return 0; for (u32 i = 0; i < g_w13_ne; i++) if (g_w13_e[i].dep == dep && g_w13_e[i].tw >= 1280) return 1; return 0; }
+static void dt_read(const NgfX *X) {   /* a record that samples the main depth twin (R-twin) or its storage alias (R-alias); runs of the same reader once */
+    static u64 lp; static u32 li, lf; if (X->kind > 4) return; u64 sh = X->kind == 4 ? X->n324_cs : X->ps;
+    for (u32 j = 0; j < X->nb; j++) { const UdrBinding *b = &g_c5_b[X->b0 + j]; if ((b->type != UDR_BIND_SAMPLED_IMAGE && b->type != UDR_BIND_COMBINED) || !b->id) continue;
+        for (u32 i = 0; i < g_w13_ne; i++) { const W13E *e = &g_w13_e[i]; if (e->tw < 1280 || (b->id != e->dep && b->id != e->ali)) continue;
+            if (lp == sh && li == (u32)b->id && lf == (u32)g_c5_fl) continue; lp = sh; li = (u32)b->id; lf = (u32)g_c5_fl;
+            dt_say(b->id == e->dep ? (e->pend ? " R-twin(alias newer) " : " R-twin ") : e->dseq > e->aseq ? " R-alias(twin newer) " : " R-alias ", X, (u32)b->id); } } }
 static u32 w13_disp_pre(const NgfX *X) {   /* kind 4, outside a pass, after its leading barrier: seeds; returns the TWINSYNC seeds to skip (bit i = X->sds[i]) */
     u32 fl = (u32)g_c5_fl, skip = 0;
-    if (fl != g_w13_fl) { g_w13_fl = fl; for (u32 i = 0; i < g_w13_ne; i++) if (g_w13_e[i].pend != 1) g_w13_e[i].aval = 0; }   /* first storage write of each alias in a flip: seeded again from the twin (an alias still newer than its twin keeps its texels) */
+    if (fl != g_w13_fl) { g_w13_fl = fl;
+        if (dt_on()) { static u64 o_[12]; say("n492 W13 flip "); say_dec((i64)fl); say(" ep "); say_dec((i64)X->ep); for (u32 q = 0; q < 12; q++) { say(" "); say_dec((i64)(g_w13_n[q] - o_[q])); o_[q] = g_w13_n[q]; }
+            say(" |"); for (u32 i = 0; i < g_w13_ne; i++) { const W13E *e = &g_w13_e[i]; say(" "); say_dec((i64)e->aw); say(":p"); say_dec((i64)e->pend); say("v"); say_dec((i64)e->aval); say(e->dseq > e->aseq ? "D" : "A"); } say("\n"); }
+        for (u32 i = 0; i < g_w13_ne; i++) { if (g_ngf_c5_probeps == 0x8e0) { g_w13_e[i].aval = 0; if (g_w13_e[i].pend) { g_w13_e[i].pend = 0; g_n492_drop++; } } else if (g_w13_e[i].pend != 1) g_w13_e[i].aval = 0; } }   /* first storage write of each alias in a flip: seeded again from the twin (an alias still newer than its twin keeps its texels) */
     w13_miss(X);   /* the dispatch samples a twin whose alias is newer (ON: forwarded before this point) */
     for (u32 j = 0; j < X->nb; j++) { const UdrBinding *b = &g_c5_b[X->b0 + j]; if (b->type != UDR_BIND_STORAGE_IMAGE || !b->id) continue;
         int ix = w13_get(b->id); if (ix < 0) continue; W13E *e = &g_w13_e[ix];
@@ -3101,21 +3505,32 @@ static u32 w13_disp_pre(const NgfX *X) {   /* kind 4, outside a pass, after its 
             if (!g_c5_stage) continue;
             c5_emit_rec(UDR_OP_IMAGE_TO_BUFFER, &tb, sizeof tb); { UdrBarrier br = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &br, sizeof br); }   /* the twin's depth aspect (udr_vk) */
             tb.image = e->ali; c5_emit_rec(UDR_OP_BUFFER_TO_IMAGE, &tb, sizeof tb); { UdrBarrier br = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &br, sizeof br); }
+            if (e->tw >= 1280 && dt_on()) dt_say(" S ", X, e->ali);
             e->aval = 1; g_w13_n[2]++; if (ts >= 0) skip |= 1u << ts; }   /* a record-order seed from another source would undo it */
         else if (ts >= 0 && g_w13_daf == 1) { skip |= 1u << ts; g_w13_n[7]++; } }   /* the alias is current or newer: the record-order seed would overwrite newer texels */
     return skip;
 }
 static void w13_disp_post(const NgfX *X) {   /* kind 4, after the dispatch: the alias is the newer side */
     for (u32 j = 0; j < X->nb; j++) { const UdrBinding *b = &g_c5_b[X->b0 + j]; if (b->type != UDR_BIND_STORAGE_IMAGE || !b->id) continue;
-        int ix = w13_find(b->id); if (ix < 0) continue; W13E *e = &g_w13_e[ix]; e->aseq = ++g_w13_seq; e->pend = e->aval ? 1 : 2; }
+        int ix = w13_find(b->id); if (ix < 0) continue; W13E *e = &g_w13_e[ix]; e->aseq = ++g_w13_seq; e->pend = e->aval ? 1 : 2; if (e->tw >= 1280 && dt_on()) dt_say(e->aval ? " D " : " D(unseeded) ", X, e->ali); }
 }
 static u32 w13_tww(u32 dep) { u32 w = 0; c5_lock(); for (u32 i = 0; i < g_c5_ntw; i++) if (g_c5_tw[i].id == dep) { w = g_c5_tw[i].w; break; } c5_unlock(); return w; }
 static int w13_tracked(u32 src, u32 dep) { for (u32 i = 0; i < g_w13_ne; i++) if (g_w13_e[i].ali == src && g_w13_e[i].dep == dep) return 1; return 0; }
 /* the depth attachment of a draw / clear: the registered image when it has the format, else the twin. 0 = none (reason in *bad) */
+/* REGRESSION GUARD D18: main menu loses its entries, hint and most of the logo. Cause: an older, smaller depth image still registered at
+   the address the engine's pool gave the interface's depth / stencil surface was taken for it, and the 1920x960 pass was clipped to its 96
+   rows. Fixed: n442. Check menu_sam (menuchk.py) before changing this (guards.py). A registered image that does not cover the area the
+   record draws, while the typed depth target does cover it, is not that surface. 0x889 (probe-from) = old rule (control). */
+static volatile u32 g_n442_n;
+static int n442_stale(u32 w, u32 h, u32 aw, u32 ah, u32 dx, u32 dy, u64 base) {
+    if (g_w50_probe_from == 889 || !aw || !ah || !dx || !dy || dx < aw || dy < ah || (w >= aw && h >= ah)) return 0;
+    u32 n = __atomic_add_fetch(&g_n442_n, 1, __ATOMIC_RELAXED); static volatile u64 s_last; u64 key = (u64)w << 48 | (u64)h << 32 | (u64)aw << 16 | ah; int new_ = __atomic_exchange_n(&s_last, key, __ATOMIC_RELAXED) != key; if (n <= 12 || !(n & 1023) || (new_ && n < 600)) { say("  n443 flip "); say_dec((i64)g_c5_ep); say("  n442 DEPSTALE "); say_dec(n); say(": registered "); say_dec(w); say("x"); say_dec(h); say(" at "); say_hex(base); say(" does not cover "); say_dec(aw); say("x"); say_dec(ah); say(", typed "); say_dec(dx); say("x"); say_dec(dy); say(" used\n"); }
+    return 1; }
 static u32 c5_depth(u64 base, u32 want, u32 *pw, u32 *ph, u32 *bad, C5Dg *D, u32 vx, u32 vy, u32 dx, u32 dy) {   /* vx / vy: the viewport extent (w60_179); dx / dy: the typed depth-target size (w60_180) */
     u32 id = 0, fmt = 0, w = 0, h = 0; int st = -1;
     int ok = base && (g_ngf_c5_depsz && dx && dy ? ngf_res_rt_image_sz(base, dx, dy, 63, 1, 0, &id, &fmt, &w, &h, &st) : ngf_res_rt_image(base, &id, &fmt, &w, &h, &st));   /* w46_m9_24 R36: several registered images at the depth base -> the one of the typed size */
     if (ok && g_ngf_c5_dsize && dx && dy && !(dx >= w && dx - w < 64 && dy >= h && dy - h < 64)) { u32 q = 8; for (u32 j = 0; j < 8; j++) { if (g_c5_dszh[j][4] && g_c5_dszh[j][0] == dx && g_c5_dszh[j][1] == dy && g_c5_dszh[j][2] == w && g_c5_dszh[j][3] == h) { q = j; break; } if (!g_c5_dszh[j][4]) { q = j; g_c5_dszh[j][0] = dx; g_c5_dszh[j][1] = dy; g_c5_dszh[j][2] = w; g_c5_dszh[j][3] = h; break; } } if (q < 8) g_c5_dszh[q][4]++; }   /* w46_m9_24: which sizes differ (first 8 kinds, unlocked diagnostic counters) */
+    if (ok && g_ngf_c5_dsize && n442_stale(w, h, *pw < (1u << 16) ? *pw : vx, *ph < (1u << 16) ? *ph : vy, dx, dy, base)) { ok = 0; id = 0; fmt = 0; st = -1; }
     c5_dw_note(base);   /* w60_182 */
     D->dwant = want; D->dhave = fmt; D->dst = st;
     if (ok && g_ngf_c5_dsize && dx && dy) c5_cnt((dx >= w && dx - w < 64 && dy >= h && dy - h < 64) ? C5R_DSZOK : C5R_DSZNO, 1);   /* w60_180: the typed size checked against registered depth images */
@@ -3171,13 +3586,18 @@ static void c5_clear(const NgfSt *s);   /* w60_164 */
 static void c5_end_t(NgfC5W *cw, const NgfSt *s, u32 pidx1, u32 sp, u8 kind, u32 count, u32 off, u64 iaddr, const UdrPipelineCreate *tpc, u32 tpid);
 static void c5_end(NgfC5W *cw, const NgfSt *s, u32 pidx1, u32 sp, u8 kind, u32 count, u32 off, u64 iaddr) { c5_end_t(cw, s, pidx1, sp, kind, count, off, iaddr, 0, 0); }
 /* tpc / tpid (w60_190): the record's pipeline is NGF backend pipeline tpid made through the IR from tpc (native tessellation) */
+/* REGRESSION GUARD UI2: menu background drops for a frame. Cause: pipeline published before its create info. Fixed: n220. Check menu_sam before changing this (guards.py). */
+/* REGRESSION GUARD OPN5: snow streaks. Cause: OPEN; candidate: index reads past the buffer. Not fixed. Check lodge_cut before changing this (guards.py). */
 static void c5_end_t(NgfC5W *cw, const NgfSt *s, u32 pidx1, u32 sp, u8 kind, u32 count, u32 off, u64 iaddr, const UdrPipelineCreate *tpc, u32 tpid) {
 #if NGF_PROF   /* w50 P70: [23] bias + diag lookups + pipe resolve, [24] targets / depth, [25] index data, [26] state + commit */
     u64 p7a_ = __builtin_ia32_rdtsc();
 #endif
     nm_bias_bind(cw);   /* P1b: the byte-bias table (only with --ngf-mem) */
     NgfX X; h_memset(&X, 0, sizeof X); u32 bad = cw->bad; X.ep = (u32)g_c5_ep;
-    C5Dg D; h_memset(&D, 0, sizeof D); D.kind = kind; D.count = count; D.dep = s->depth; for (u32 i = 0; i < 4; i++) { D.rt[i] = s->rt[i]; D.st[i] = -2; } D.dst = -2;
+    if (!g_n321_f0 && s->rt[0] && s->rtw[0] == 512 && s->rth[0] == 512 && s->rtfmt[0] == UDR_FMT_R16G16B16A16_FLOAT && (s->ps >> 36) == 1) { g_n321_f0 = g_c5_ep ? g_c5_ep : 1; say("  n321 UI window: first draw into a dialogue card at flip "); say_dec((i64)g_c5_ep); say(" -> interface log at flips +40..+43\n"); }
+    if (g_n323_nfb) for (u32 i_ = 0; i_ < 4; i_++) if (s->rt[i_] && n323_fb_has(s->rt[i_])) n323_who(s->rt[i_], s->ps, s->vs, 0, kind, s->ts.bl_en[i_]);   /* n323: who draws into a filled image */
+    if (cw->bad && s->rt[0] && n321_is_card(s->rt[0])) { static volatile u32 s_cb; if (__atomic_fetch_add(&s_cb, 1, __ATOMIC_RELAXED) < 60) { say("  n321 CARD draw arrives at C5 already refused: reason "); say_dec(cw->bad); say(" ("); say(cw->bad < C5R_N ? g_c5_rn[cw->bad] : "?"); say(") ps "); say_hex(s->ps); say(" dop "); say_dec(s->ts.dop); say(" cb_mode "); say_dec(s->ts.cb_mode); say(" flip "); say_dec((i64)g_c5_ep); say("\n"); } }
+    C5Dg D; h_memset(&D, 0, sizeof D); D.kind = kind; D.count = count; D.dep = s->depth; for (u32 i = 0; i < 8; i++) D.rt[i] = s->rt[i]; for (u32 i = 0; i < 4; i++) D.st[i] = -2; D.dst = -2;
     D.rtw = s->rtw[0]; D.rth = s->rth[0]; D.miss = cw->miss; D.vsa = s->vs; D.psa = s->ps; if (!g_w50_ndl) for (u32 i = 0; i < 3; i++) if (s->rt[i]) { u32 f0 = 0, w0 = 0, h0 = 0; int s0 = 0; ngf_res_rt_image(s->rt[i], &D.rid[i], &f0, &w0, &h0, &s0); }   /* w60_125 diag */
     if (cw->miss && !g_w50_ndl) { u32 i0 = 0, f0 = 0, w0 = 0, h0 = 0; ngf_res_rt_image(cw->miss, &i0, &f0, &w0, &h0, &D.mst); }   /* w50 NDL (--ngf-c5-nodiaglk, dev, OFF): these registry lookups (global lock, 3 + 1 per draw) only fill the window-end draw table (c5_write_tsv) */
 #if NGF_PROF
@@ -3228,6 +3648,7 @@ static void c5_end_t(NgfC5W *cw, const NgfSt *s, u32 pidx1, u32 sp, u8 kind, u32
     if (!bad && kind != 2) {
         u32 isz = (s->idx_size & 1) ? 4 : 2; u64 a = kind == 1 ? iaddr : iaddr + (u64)off * isz, o2;
         if (!g_ngf_c5_ibsz && kind == 0 && s->idx_bufsize && count && (u64)off + count > s->idx_bufsize) { __atomic_add_fetch(&g_w8_geo_n[0], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_w8_geo_n[1], (u64)off + count - (s->idx_bufsize > off ? s->idx_bufsize : off), __ATOMIC_RELAXED); }   /* audit w8 GEOCNT: the PS4 VGT reads these indices as 0; NGF reads the memory behind the buffer */
+        if (!g_ngf_c5_quadx && s->ts.topo_ok == 2) lim_note(LIM_QUADIDX, s->ps, count, 0);
         if (!g_ngf_c5_quadx && s->ts.topo_ok == 2) __atomic_add_fetch(&g_w8_geo_n[2], 1, __ATOMIC_RELAXED);   /* audit w8 GEOCNT: an INDEXED quad list drawn as a plain triangle list (4 indices per quad read as triangles) */
         if (g_ngf_c5_ibsz && kind == 0 && s->idx_bufsize && count && (u64)off + count > s->idx_bufsize && s->ts.topo_ok != 2) {   /* w46_mc2 --ngf-c5-ibsize (dev, OFF): the PS4 VGT reads indices past setIndexBufferSize as 0 */
             u32 valid = s->idx_bufsize > off ? s->idx_bufsize - off : 0; nsh_add(&g_w46ib_n[0], 1); nsh_add(&g_w46ib_n[3], count - valid);
@@ -3254,13 +3675,14 @@ static void c5_end_t(NgfC5W *cw, const NgfSt *s, u32 pidx1, u32 sp, u8 kind, u32
         u32 nq = count / 4;
         if (nq > 4096) { u32 *tq = g_ngf_c5_quadx ? (u32 *)c5_qx_take((u64)nq * 24) : 0; u32 why = C5R_IDX; u64 o2 = ~0ull;   /* w46_m9_18: more than 4096 quads -> 32-bit indices */
             if (tq) { for (u32 qq = 0; qq < nq; qq++) { u32 bq = 4 * qq, *pq = tq + 6 * qq; pq[0] = bq; pq[1] = bq + 1; pq[2] = bq + 2; pq[3] = bq; pq[4] = bq + 2; pq[5] = bq + 3; } o2 = c5_copy_s((u64)tq, (u64)nq * 24, &why, 0, &cw->rep, C5RF_IDX); }
-            if (o2 == ~0ull) { c5_cnt(C5R_QUADF, 1); if (g_ngf_c5_quadx) nsh_add(&g_c5_qx_n[2], 1); } else { X.ioff = o2; X.idx32 = 1; X.ibase = (u64)tq; X.ibytes = nq * 24; kind = 1; count = nq * 6; nsh_add(&g_c5_qx_n[1], 1); nsh_add(&g_c5_qx_n[3], nq); } }
+            if (o2 == ~0ull) { lim_note(LIM_QUADBIG, s->ps, nq, 4096); c5_cnt(C5R_QUADF, 1); if (g_ngf_c5_quadx) nsh_add(&g_c5_qx_n[2], 1); } else { X.ioff = o2; X.idx32 = 1; X.ibase = (u64)tq; X.ibytes = nq * 24; kind = 1; count = nq * 6; nsh_add(&g_c5_qx_n[1], 1); nsh_add(&g_c5_qx_n[3], nq); } }
         else { u32 why = C5R_IDX; u64 o2 = c5_copy_s((u64)s_qi, (u64)nq * 12, &why, 0, &cw->rep, C5RF_IDX);
             if (o2 == ~0ull) c5_cnt(C5R_QUADF, 1); else { X.ioff = o2; X.idx32 = 0; X.ibase = (u64)s_qi; X.ibytes = nq * 12; kind = 1; count = nq * 6; c5_cnt(C5R_QUAD, 1); } } }
 #if NGF_PROF
     u64 p7d_ = __builtin_ia32_rdtsc(); __atomic_add_fetch(&g_w47_dp[25], p7d_ - p7c_, __ATOMIC_RELAXED);
 #endif
     D.pw = X.pw; D.ph = X.ph;
+    if (bad && !cw->bad && s->rt[0] && n321_is_card(s->rt[0])) { static volatile u32 s_cb2; if (__atomic_fetch_add(&s_cb2, 1, __ATOMIC_RELAXED) < 60) { say("  n321 CARD draw NOT RECORDED by C5: reason "); say_dec(bad); say(" ("); say(bad < C5R_N ? g_c5_rn[bad] : "?"); say(") ps "); say_hex(s->ps); say(" flip "); say_dec((i64)g_c5_ep); say("\n"); } }
     if (bad) { c5_cnt(bad, 1); D.reason = bad; c5_diag(&D); if (s->ts.dop & 0x1F) c5_clear(s); return; }   /* w60_164: a clrcol draw not made still clears */
     X.pipe = tpc ? tpid : (u32)q; X.irp = tpc ? 1u : 0u; X.kind = kind; X.count = count; X.ninst = s->ninst ? s->ninst : 1; X.ce = cw->ce; X.vs = s->vs; X.ps = s->ps; X.nsd = 0;
     if (s->base_index && (g_w12_census || g_w12_io)) { __atomic_add_fetch(&g_w12_ac[4], 1, __ATOMIC_RELAXED); if (g_w12_io) X.w12vo = s->base_index; }   /* audit w12 W12-2 */
@@ -3309,14 +3731,19 @@ static void c5_clear(const NgfSt *s) {
     u32 ops = t->dop & 0x1F, bad = 0; NgfX X; h_memset(&X, 0, sizeof X); X.ep = (u32)g_c5_ep; X.pw = X.ph = 1u << 16;
     u32 want = t->d_kind == NGF_DK_D16 ? UDR_FMT_D16_UNORM : t->d_kind == NGF_DK_D32S8 ? UDR_FMT_D32_FLOAT_S8_UINT : 0;
     if (!(ops & (NGF_DOP_DCLEAR | NGF_DOP_SCLEAR)) || (ops & ~(u32)(NGF_DOP_DCLEAR | NGF_DOP_SCLEAR)) || !want || !s->depth) bad = C5R_XOP;
+    u32 ax = 0, ay = 0;
     if (!bad) { u32 id = 0, fmt = 0, w = 0, h = 0; int st = -1;   /* the size: the registered image's (the clear has no colour target) */
-        if (ngf_res_rt_image(s->depth, &id, &fmt, &w, &h, &st)) { X.pw = w; X.ph = h; }
+        if (s->vp_set) { float sx = nsh_f(s->vp_scale[0]), sy = nsh_f(s->vp_scale[1]); float r_ = nsh_f(s->vp_off[0]) + (sx < 0 ? -sx : sx), b_ = nsh_f(s->vp_off[1]) + (sy < 0 ? -sy : sy);   /* n442: the area the clear covers */
+            if (r_ >= 1 && r_ <= 16384 && b_ >= 1 && b_ <= 16384) { ax = (u32)(r_ + 0.999f); ay = (u32)(b_ + 0.999f); } }
+        if ((s->scr[2] || s->scr[3]) && (i32)s->scr[2] > 0 && (i32)s->scr[3] > 0) { if (ax > s->scr[2]) ax = s->scr[2]; if (ay > s->scr[3]) ay = s->scr[3]; }   /* n443: a viewport's guard margin is not drawn */
+        if ((s->vpsc[2] || s->vpsc[3]) && (i32)s->vpsc[2] > 0 && (i32)s->vpsc[3] > 0) { if (ax > s->vpsc[2]) ax = s->vpsc[2]; if (ay > s->vpsc[3]) ay = s->vpsc[3]; }
+        if (ngf_res_rt_image(s->depth, &id, &fmt, &w, &h, &st) && !(g_ngf_c5_dsize && n442_stale(w, h, ax, ay, s->dtw, s->dth, s->depth))) { X.pw = w; X.ph = h; }
         else { __atomic_add_fetch(&g_c5_clu_n[0], 1, __ATOMIC_RELAXED);
             /* w46_m9_21 R28 (--ngf-c5-clr-typed, dev, off): the buffer has no surface object -> the typed depth-target size (setDepthRenderTarget)
                sizes the clear; c5_depth below then makes / finds the buffer's twin by that size (X.pw stays 'no colour target') */
             if (g_ngf_c5_clrtyped && g_ngf_c5_dsize && s->dtw && s->dth && s->dtw <= 16384 && s->dth <= 16384) __atomic_add_fetch(&g_c5_clu_n[1], 1, __ATOMIC_RELAXED);
             else bad = C5R_XOP; } }
-    if (!bad) { X.dep = c5_depth(s->depth, want, &X.pw, &X.ph, &bad, &D, 0, 0, s->dtw, s->dth); if (!bad) { w46_tsy_dlay(s->depth, s->dtm, s->dtw); X.twf = c5_twf(s->depth, X.dep); } }
+    if (!bad) { X.dep = c5_depth(s->depth, want, &X.pw, &X.ph, &bad, &D, ax, ay, s->dtw, s->dth); if (!bad) { w46_tsy_dlay(s->depth, s->dtm, s->dtw); X.twf = c5_twf(s->depth, X.dep); } }
     if (bad) { c5_cnt(bad, 1); D.reason = bad; c5_diag(&D); return; }
     c5_vpsc(s, &X); D.pw = X.pw; D.ph = X.ph;
     X.kind = 3; X.count = ops; X.pipe = ~0u; X.dyn.blend_const[0] = nsh_f(t->dclear); X.dyn.st_ref = t->sclear;
@@ -3455,6 +3882,7 @@ static void w9_wd_exec(const NgfX *X) {   /* audit w9 WDCHK: does this record re
     if (X->ibase && X->ibytes && w9_wd_hit(X->ibase, X->ibytes, X->ep)) hb++;
     if (hb) { g_w9_wd[1]++; g_w9_wd[2] += hb; }
 }
+/* REGRESSION GUARD UI2: menu background drops for a frame. Cause: pipeline published before its create info. Fixed: n220. Check menu_sam before changing this (guards.py). */
 static int w9_x_stor(const NgfX *X) {   /* audit w9 WAITBAR: the record may write memory through a shader (storage buffer / image written or atomic) */
     const UdrPipelineCreate *pc = 0;
     if (X->kind <= 2 && !X->irp && X->pipe < NSH_PIPE_N) pc = g_nsh_pipe[X->pipe].xpc ? g_nsh_pipe[X->pipe].xpc : g_nsh_pipe[X->pipe].pc;
@@ -3482,6 +3910,137 @@ static void c5_xrf_test(NgfX *X, u32 wn, u64 wbase, u32 rn, u64 rbase, u64 rbyte
     if (el == 8) { const u16 *q = (const u16 *)p; for (u32 i = 0; i < 4; i++) X->xf_col[i] = c5_xrf_half(q[i]); }
     else { int bgr = fmt == UDR_FMT_B8G8R8A8_UNORM || fmt == UDR_FMT_B8G8R8A8_SRGB; for (u32 i = 0; i < 4; i++) X->xf_col[i] = (float)p[(bgr && i < 3) ? 2 - i : i] / 255.0f; }
     X->xf_img = id; nsh_add(&g_c5_xrf_n[2], 1);
+}
+/* n322 FILL IDENTITY (dev candidate, 23 Dec; user reports D8 + Dr Hill book: the dialogue cards are never cleared; E6 history: the card is "cleared every frame by
+   the fill-from-pattern compute" that writes its memory AS A BUFFER). The game fills memory with a compute dispatch: one written buffer, one read-only buffer holding
+   the pattern. NGF runs the dispatch into its buffer span of that address; an IMAGE that owns the same memory (a registered render target, a C5 alias) never saw the
+   fill. Rule, for every dispatch (no shader identity, no address, no constant): when the one written buffer starts at memory an image owns, covers that image, and
+   the pattern is uniform per texel, the image is cleared to the pattern right after the dispatch, in submission order - the registered image now, and at execution the
+   image that wrote that memory last when it is another one (an alias). Nothing is cleared that the game does not fill. Not applied (counted by case): pattern not
+   uniform / not readable, a format whose non-zero pattern has no colour conversion here, a fill smaller than the surface, a volume, a depth format. */
+static volatile u32 g_n322_fill = 1; static volatile u64 g_n322_c[12];
+typedef struct { u64 base, cs, bytes; u32 fmt, w, h, why, n, f0, f1, pat; } N322K; static N322K g_n322_k[64]; static u32 g_n322_kn;
+static void n322_note(u64 base, u64 cs, u64 bytes, u32 fmt, u32 w, u32 h, u32 why, u32 pat) {
+    c5_lock(); u32 n = g_n322_kn, i = 0; for (; i < n; i++) if (g_n322_k[i].base == base && g_n322_k[i].cs == cs && g_n322_k[i].why == why && g_n322_k[i].fmt == fmt && g_n322_k[i].w == w && g_n322_k[i].h == h) break;
+    if (i == n && n < 64) { N322K *k = &g_n322_k[n]; k->base = base; k->cs = cs; k->bytes = bytes; k->fmt = fmt; k->w = w; k->h = h; k->why = why; k->n = 0; k->f0 = (u32)g_c5_ep; k->pat = pat; g_n322_kn = n + 1; }
+    if (i < 64) { g_n322_k[i].n++; g_n322_k[i].f1 = (u32)g_c5_ep; } c5_unlock(); }
+static float n322_lin(float v) { if (v <= 0.04045f) return v / 12.92f; float x = (v + 0.055f) / 1.055f, r = 1.0f; for (int i = 0; i < 14; i++) { float r4 = r * r * r * r; r = (4.0f * r + x / r4) / 5.0f; } return x * x * r * r; }   /* sRGB -> linear: x^2.4 = x^2 * (x^0.2)^2, the fifth root by Newton (no libm here) */
+static int n322_color(u32 fmt, const u8 *p, float *c) {   /* one texel of the pattern as a clear colour; 0 = no conversion for this format */
+    c[0] = c[1] = c[2] = c[3] = 0;
+    if (fmt == UDR_FMT_R16G16B16A16_FLOAT) { const u16 *q = (const u16 *)p; for (u32 i = 0; i < 4; i++) c[i] = c5_xrf_half(q[i]); return 1; }
+    if (fmt == UDR_FMT_R16G16_FLOAT) { const u16 *q = (const u16 *)p; c[0] = c5_xrf_half(q[0]); c[1] = c5_xrf_half(q[1]); return 1; }
+    if (fmt == UDR_FMT_R16_FLOAT) { const u16 *q = (const u16 *)p; c[0] = c5_xrf_half(q[0]); return 1; }
+    if (fmt == UDR_FMT_R32_FLOAT || fmt == UDR_FMT_R32G32_FLOAT || fmt == UDR_FMT_R32G32B32A32_FLOAT) { u32 nc = fmt == UDR_FMT_R32_FLOAT ? 1 : fmt == UDR_FMT_R32G32_FLOAT ? 2 : 4; mem_copy(c, p, nc * 4); return 1; }
+    if (fmt == UDR_FMT_R8G8B8A8_UNORM || fmt == UDR_FMT_B8G8R8A8_UNORM || fmt == UDR_FMT_R8G8B8A8_SRGB || fmt == UDR_FMT_B8G8R8A8_SRGB) { int bgr = fmt == UDR_FMT_B8G8R8A8_UNORM || fmt == UDR_FMT_B8G8R8A8_SRGB, sr = fmt == UDR_FMT_R8G8B8A8_SRGB || fmt == UDR_FMT_B8G8R8A8_SRGB;
+        for (u32 i = 0; i < 4; i++) { float v = (float)p[(bgr && i < 3) ? 2 - i : i] / 255.0f; c[i] = (sr && i < 3) ? n322_lin(v) : v; } return 1; }
+    if (fmt == UDR_FMT_R8_UNORM) { c[0] = (float)p[0] / 255.0f; return 1; }
+    if (fmt == UDR_FMT_R8G8_UNORM) { c[0] = (float)p[0] / 255.0f; c[1] = (float)p[1] / 255.0f; return 1; }
+    if (fmt == UDR_FMT_R16_UNORM) { const u16 *q = (const u16 *)p; c[0] = (float)q[0] / 65535.0f; return 1; }
+    return 0; }
+/* n323: the game's fill dispatch as it is bound (E6 history, reference only: pattern buffer P, destination D, constants K = {dword count, index mask}; the
+   destination gets P[i & mask] for i < count). Recognised by SHAPE, not by its code: one written buffer; either ONE read-only buffer = the pattern (n322), or TWO
+   small read-only buffers where exactly one reads as {count, mask} (mask = 2^k - 1 <= 63, count > 0) and the other holds mask + 1 equal dwords. */
+/* n325 (diagnostic, 23 Dec): BUFFER / IMAGE CENSUS. Every storage buffer a dispatch binds is compared with the memory C5 renders / stores to (the last-writer
+   list). Kinds: 1 a WRITTEN buffer starts at such an image and the dispatch writes 2 or more buffers (the fill test only judges one-written-buffer dispatches);
+   2 a written buffer starts BEFORE such an image and reaches into it; 3 a written buffer starts INSIDE one; 4 a READ-ONLY buffer starts at one (the kernel reads as
+   bytes what was drawn - GPU data that is never in game memory); 5 a read-only buffer overlaps one in another way. Counted and tabled per (kind, image memory,
+   kernel); nothing acts on it. */
+typedef struct { u64 base, cs, lo, n; u32 kind, cnt, f0, f1, id; } N325S; static N325S g_n325_s[48]; static u32 g_n325_ns; static volatile u64 g_n325_c[8];
+static void n325_put(u32 kind, u64 base, u32 id, u64 cs, u64 lo, u64 n) {
+    __atomic_add_fetch(&g_n325_c[kind], 1, __ATOMIC_RELAXED);
+    c5_lock(); u32 m = g_n325_ns, i = 0; for (; i < m; i++) if (g_n325_s[i].kind == kind && g_n325_s[i].base == base && g_n325_s[i].cs == cs) break;
+    if (i == m && m < 48) { N325S *e = &g_n325_s[m]; e->base = base; e->cs = cs; e->lo = lo; e->n = n; e->kind = kind; e->cnt = 0; e->f0 = (u32)g_c5_ep; e->id = id; g_n325_ns = m + 1; }
+    if (i < 48) { g_n325_s[i].cnt++; g_n325_s[i].f1 = (u32)g_c5_ep; } else __atomic_add_fetch(&g_n325_c[7], 1, __ATOMIC_RELAXED);
+    c5_unlock(); }
+static void n325_span(u64 cs, u64 lo, u64 n, int written, u32 wn) {
+    if (!lo || n < 16) return; __atomic_add_fetch(&g_n325_c[0], 1, __ATOMIC_RELAXED); u64 hi = lo + n, hb[5], below = 0; u32 hid[5], hk[5], nh = 0, bid = 0;
+    c5_lock();
+    for (u32 i = 0; i < g_c5_nlw; i++) { u64 b = g_c5_lw[i].base; if (!b) continue;   /* the address test first, the liveness test only for a candidate */
+        if (b == lo) { if ((written && wn < 2) || nh >= 4 || !c5_live(b, &g_c5_lw[i].seq)) continue; hb[nh] = b; hid[nh] = g_c5_lw[i].id; hk[nh++] = written ? 1u : 4u; }
+        else if (b > lo && b < hi) { if (nh >= 4 || !c5_live(b, &g_c5_lw[i].seq)) continue; hb[nh] = b; hid[nh] = g_c5_lw[i].id; hk[nh++] = written ? 2u : 5u; }
+        else if (b < lo && b > below && c5_live(b, &g_c5_lw[i].seq)) { below = b; bid = g_c5_lw[i].id; } }
+    c5_unlock();
+    if (below) { u32 id = 0, fmt = 0, w = 0, h = 0; int st = 0;   /* the nearest rendered-to image below the buffer: does its memory reach the buffer's start? (size from the registry image) */
+        if (ngf_res_rt_image(below, &id, &fmt, &w, &h, &st) && id) { u64 sz = (u64)w * h * (u64)udr_format_bytes(fmt); if (sz && lo < below + sz) { hb[nh] = below; hid[nh] = bid; hk[nh++] = written ? 3u : 5u; } } }
+    for (u32 q = 0; q < nh; q++) { n325_put(hk[q], hb[q], hid[q], cs, lo, n); if (hk[q] >= 2) n324_watch2(hb[q], hid[q], lo); } }   /* n326: the ORDER trace follows these images too */
+static volatile u64 g_n323_c[8];
+static volatile u64 g_n326_c[8];   /* n326 COVERED IMAGES: 0 found inside a zero fill and recorded, 1 no registry image at the address, 2 not fully covered / depth / block format, 3 more than three, 4 clears executed (registry image), 5 clears executed (last-writer alias) */
+static int n324_sig(u64 code, u32 *nd, u64 *hh) {   /* 0 unknown / unreadable, 1 = the 12-dword copy, 2 = the 27-dword value fill, 3 = the 18-dword pattern fill */
+    *nd = 0; *hh = 0; if (!code || !nsh_rd_ok(code, 4)) return 0; u32 n = 0; for (; n < 1024; n++) { if (!nsh_rd_ok(code + 4ull * n, 4)) return 0; if (*(const u32 *)(code + 4ull * n) == 0xBF810000u) { n++; break; } } if (n >= 1024 && *(const u32 *)(code + 4ull * 1023) != 0xBF810000u) return 0;
+    const u8 *c = (const u8 *)code; u64 h = 0xcbf29ce484222325ull; for (u32 i = 0; i < 4 * n; i++) h = (h ^ c[i]) * 0x100000001b3ull; *nd = n; *hh = h;
+    return (n == 12 && h == 0x9e7c4b6c7eda7041ull) ? 1 : (n == 27 && h == 0xa55a26d3b5a7ba20ull) ? 2 : (n == 18 && h == 0x8ff4a5ff123dd4f8ull) ? 3 : (n == 12 && h == 0x4041d224051d0872ull) ? 4 : 0; }   /* n325: 4 = the value fill from a parameter buffer. Read from this build's own listing of the game's kernel (q23i_menu_sam, --ngf-diag-spvdump): i = group * 64 + thread; if i < destination records: destination[i] = the FIRST dword of the read-only buffer in s[4:7]; the destination is the buffer in s[0:3]. Its other 12 bytes are never read */
+static void n324_sig_say(u64 cs) { static u64 s_c[16]; static volatile u32 s_n; u32 n = s_n; if (n > 16) n = 16; for (u32 i = 0; i < n; i++) if (s_c[i] == cs) return; u32 i = __atomic_fetch_add(&s_n, 1, __ATOMIC_RELAXED); if (i >= 16) return; s_c[i] = cs;
+    u32 nd = 0; u64 hh = 0; int k = n324_sig(cs, &nd, &hh); say("  n324 KERNEL "); say_hex(cs); say(": "); say_dec(nd); say(" dwords, code hash "); say_hex(hh); say(k == 1 ? " = the block copy" : k == 2 ? " = the value fill" : k == 3 ? " = the pattern fill" : k == 4 ? " = the value fill from a parameter buffer (every record gets the buffer's first dword)" : " = not a known kernel"); say("\n"); }
+static void n323_detail(u64 cs, u32 gx, u64 wb, u64 wz, u32 fmt, u32 w, u32 h, u32 why, u32 rn, const u64 *rb, const u64 *rz, u32 nub, u64 ub, u64 uz) {
+    static u64 s_k[24][2]; static volatile u32 s_n; u32 n = s_n, c = 0; if (n > 24) n = 24; for (u32 i = 0; i < n; i++) if (s_k[i][0] == cs && s_k[i][1] == why) c++; if (c >= 3) return;
+    u32 i = __atomic_fetch_add(&s_n, 1, __ATOMIC_RELAXED); if (i >= 24) return; s_k[i][0] = cs; s_k[i][1] = why;
+    say("  n323 FILLDETAIL: dispatch "); say_hex(cs); say(" groups "); say_dec(gx); say(" writes "); say_hex(wb); say(" + "); say_dec((i64)wz); say(" (image "); say_dec(w); say("x"); say_dec(h); say(" fmt "); say_dec(fmt); say(") case "); say_dec(why); say(" flip "); say_dec((i64)g_c5_ep); say("; read-only storage buffers "); say_dec(rn);
+    for (u32 k = 0; k < rn && k < 4; k++) { say(" ["); say_hex(rb[k]); say(" + "); say_dec((i64)rz[k]); u64 m = rz[k] > 32 ? 32 : rz[k]; if (m >= 4 && nsh_rd_ok(rb[k], m)) { say(" :"); for (u64 q = 0; q + 4 <= m; q += 4) { say(" "); say_hex(*(const u32 *)(rb[k] + q)); } } else say(" not readable"); say("]"); }
+    say("; uniform buffers "); say_dec(nub); if (nub) { say(" ["); say_hex(ub); say(" + "); say_dec((i64)uz); u64 m = uz > 32 ? 32 : uz; if (m >= 4 && nsh_rd_ok(ub, m)) { say(" :"); for (u64 q = 0; q + 4 <= m; q += 4) { say(" "); say_hex(*(const u32 *)(ub + q)); } } say("]"); }
+    say("\n"); }
+static void n322_fill_test(NgfX *X, u64 cs, u32 gx, u32 wn, u64 wbase, u64 wbytes, u32 rn, const u64 *rb, const u64 *rz, u32 nub, u64 ub, u64 uz) {
+    if (wn != 1 || !wbase) return; __atomic_add_fetch(&g_n322_c[0], 1, __ATOMIC_RELAXED);
+    u32 id = 0, fmt = 0, w = 0, h = 0, ali = 0, vol = 0; int st = 0; int reg = ngf_res_rt_image(wbase, &id, &fmt, &w, &h, &st) && id;
+    if (!reg) { id = 0; c5_lock(); for (u32 i = g_c5_nca; i-- > 0; ) { const C5Ca *a = &g_c5_ca[i]; if (a->base != wbase) continue; if (a->d) { vol = 1; continue; } ali = a->id; fmt = a->fmt; w = a->w; h = a->h; break; } c5_unlock(); }
+    if (!reg && !ali) { if (vol) { __atomic_add_fetch(&g_n322_c[6], 1, __ATOMIC_RELAXED); n322_note(wbase, cs, wbytes, 0, 0, 0, 6, 0); n323_detail(cs, gx, wbase, wbytes, 0, 0, 0, 6, rn, rb, rz, nub, ub, uz); } else __atomic_add_fetch(&g_n322_c[7], 1, __ATOMIC_RELAXED); return; }
+    __atomic_add_fetch(&g_n322_c[reg ? 1 : 2], 1, __ATOMIC_RELAXED);
+    if (!reg || c5_lw_has(wbase)) { n324_watch(wbase, reg ? id : ali); n324_sig_say(cs); }
+    if (reg && !c5_lw_has(wbase)) { __atomic_add_fetch(&g_n322_c[11], 1, __ATOMIC_RELAXED); return; }   /* the image at this memory was never a render / storage target (a texture the game uploads): its content comes from the game's memory, not from here (counted, not tabled) */
+    #define N323_NO(why_, ci_, pat_) do { __atomic_add_fetch(&g_n322_c[ci_], 1, __ATOMIC_RELAXED); n322_note(wbase, cs, wbytes, fmt, w, h, why_, pat_); n323_detail(cs, gx, wbase, wbytes, fmt, w, h, why_, rn, rb, rz, nub, ub, uz); return; } while (0)
+    u32 el = (u32)udr_format_bytes(fmt); int dep = fmt == UDR_FMT_D16_UNORM || fmt == UDR_FMT_D32_FLOAT || fmt == UDR_FMT_D32_FLOAT_S8_UINT || fmt == UDR_FMT_D16_UNORM_S8_UINT;
+    if (!el || el > 16 || dep) N323_NO(4, 5, 0);
+    u8 tx[16]; int zero = 1; u64 fill = wbytes;   /* fill: the bytes the dispatch writes from the start of the buffer */
+    u32 sgn_ = 0; u64 sgh_ = 0; int sg_ = rn == 1 ? n324_sig(cs, &sgn_, &sgh_) : 0;
+    if (rn == 1 && sg_ == 4) {   /* n325: the value-fill kernel - every record of the destination gets the first dword of its small read-only buffer */
+        if (rz[0] < 4 || !nsh_rd_ok(rb[0], 4)) N323_NO(3, 4, 0);
+        u32 val = *(const u32 *)rb[0]; u64 nd = (u64)gx * 64; if (wbytes / 4 < nd) nd = wbytes / 4; fill = nd * 4;
+        if (el % 4 == 0) { for (u32 i = 0; i < el; i++) tx[i] = (u8)(val >> (8 * (i & 3))); }
+        else { const u8 *vb = (const u8 *)&val; for (u32 i = 1; i < 4; i++) if (vb[i] != vb[i % el]) N323_NO(2, 3, val); for (u32 i = 0; i < el; i++) tx[i] = vb[i]; }   /* a texel shorter than the dword: uniform only when the dword repeats it */
+        zero = !val; __atomic_add_fetch(&g_n323_c[2], 1, __ATOMIC_RELAXED); }
+    else if (rn == 1) {
+        u64 n = rz[0]; if (n > 4096) N323_NO(7, 3, (u32)n);   /* a source longer than a pattern: a copy, not a fill */
+        if (!n || !nsh_rd_ok(rb[0], n)) N323_NO(3, 4, 0);
+        const u8 *p = (const u8 *)rb[0]; int uni = 1;
+        if (n >= el) { for (u64 i = 0; i < n; i++) { if (p[i]) zero = 0; if (i >= el && p[i] != p[i % el]) { uni = 0; break; } } for (u32 i = 0; i < el; i++) tx[i] = p[i]; }
+        else if (el % (u32)n == 0) { for (u32 i = 0; i < el; i++) { tx[i] = p[i % n]; if (tx[i]) zero = 0; } }   /* a pattern shorter than one texel repeats inside it */
+        else uni = 0;
+        if (!uni) N323_NO(2, 3, 0);
+        { u32 nd_ = 0; u64 hh_ = 0; if (n324_sig(cs, &nd_, &hh_) != 3 || rz[0] > 256) N323_NO(9, 3, zero ? 0u : 1u); }   /* n324: ONE read-only buffer is taken as a pattern only for the pattern-fill code itself; any other kernel's small buffer is its parameters, not a pattern (n322 / n323 cleared the 1920x1080 R8 target at 0x236668000 whenever kernel 0x24f261f00's 16 parameter bytes were all zero - not a proven fill) */
+        __atomic_add_fetch(&g_n323_c[0], 1, __ATOMIC_RELAXED); }
+    else if (rn == 2) { int hit = -1; u32 val = 0; u64 cnt = 0;
+        for (int i = 0; i < 2; i++) { u64 ka = rb[i], kn = rz[i], pa = rb[1 - i], pn = rz[1 - i]; if (kn < 8 || kn > 64 || pn < 4 || pn > 4096 || !nsh_rd_ok(ka, 8)) continue;
+            u32 c0 = ((const u32 *)ka)[0], mk = ((const u32 *)ka)[1]; if (!c0 || mk > 63 || (mk & (mk + 1)) || pn < 4ull * (mk + 1) || !nsh_rd_ok(pa, 4ull * (mk + 1))) continue;
+            const u32 *pt = (const u32 *)pa; int eq = 1; for (u32 j = 1; j <= mk; j++) if (pt[j] != pt[0]) { eq = 0; break; } if (!eq) continue;
+            if (hit >= 0) { hit = -2; break; } hit = i; val = pt[0]; cnt = c0; }
+        if (hit == -2) N323_NO(3, 4, 2);   /* both readings fit: ambiguous */
+        if (hit < 0) N323_NO(rz[0] > 4096 || rz[1] > 4096 ? 7 : 2, 3, 0);
+        u64 nd = cnt; if ((u64)gx * 64 < nd) nd = (u64)gx * 64; if (wbytes / 4 < nd) nd = wbytes / 4; fill = nd * 4;
+        if (el % 4 == 0) { for (u32 i = 0; i < el; i++) tx[i] = (u8)(val >> (8 * (i & 3))); }
+        else { const u8 *vb = (const u8 *)&val; for (u32 i = 1; i < 4; i++) if (vb[i] != vb[i % el]) N323_NO(2, 3, val); for (u32 i = 0; i < el; i++) tx[i] = vb[i]; }
+        zero = !val; __atomic_add_fetch(&g_n323_c[1], 1, __ATOMIC_RELAXED); }
+    else N323_NO(3, 4, rn);
+    if (fill < (u64)w * h * el) N323_NO(5, 10, (u32)fill);   /* the fill is smaller than the surface: another layout of the memory, or a partial fill */
+    float c[4] = {0, 0, 0, 0}; u32 pat = 0; mem_copy(&pat, tx, el < 4 ? el : 4);
+    if (!zero && !n322_color(fmt, tx, c)) N323_NO(4, 5, pat);
+    #undef N323_NO
+    X->xf_mn = 0;
+    if (zero) {   /* n326 COVERED IMAGES: the fill zeroes all of [wbase, wbase + fill); every other image C5 renders to whose memory lies inside it is zeroed on the console too (census n325: a 480x270 target inside the R8 target's memory) */
+        u64 hi_ = wbase + fill, cb_[8]; u32 cn_ = 0;
+        c5_lock(); for (u32 i = 0; i < g_c5_nlw && cn_ < 8; i++) { u64 b = g_c5_lw[i].base; if (b > wbase && b < hi_ && c5_live(b, &g_c5_lw[i].seq)) cb_[cn_++] = b; } c5_unlock();
+        for (u32 q = 0; q < cn_; q++) { u32 id2 = 0, f2 = 0, w2 = 0, h2 = 0; int st2 = 0;
+            if (!ngf_res_rt_image(cb_[q], &id2, &f2, &w2, &h2, &st2) || !id2) { __atomic_add_fetch(&g_n326_c[1], 1, __ATOMIC_RELAXED); continue; }
+            u64 sz2 = (u64)w2 * h2 * (u64)udr_format_bytes(f2); int dp2 = f2 == UDR_FMT_D16_UNORM || f2 == UDR_FMT_D32_FLOAT || f2 == UDR_FMT_D32_FLOAT_S8_UINT || f2 == UDR_FMT_D16_UNORM_S8_UINT;
+            if (!sz2 || dp2 || udr_format_bytes(f2) > 16 || cb_[q] + sz2 > hi_) { __atomic_add_fetch(&g_n326_c[2], 1, __ATOMIC_RELAXED); continue; }
+            if (X->xf_mn >= 3) { __atomic_add_fetch(&g_n326_c[3], 1, __ATOMIC_RELAXED); continue; }
+            X->xf_mb[X->xf_mn] = cb_[q]; X->xf_mi[X->xf_mn] = id2; X->xf_mn++; __atomic_add_fetch(&g_n326_c[0], 1, __ATOMIC_RELAXED);
+            { static volatile u32 s_m; static u64 s_mb[16]; u32 m_ = s_m, sn_ = 0; if (m_ > 16) m_ = 16; for (u32 i = 0; i < m_; i++) if (s_mb[i] == cb_[q]) sn_ = 1;
+              if (!sn_) { u32 i = __atomic_fetch_add(&s_m, 1, __ATOMIC_RELAXED); if (i < 16) { s_mb[i] = cb_[q]; say("  n326 COVERED: the zero fill of "); say_hex(wbase); say(" + "); say_dec((i64)fill); say(" by dispatch "); say_hex(cs); say(" also covers image "); say_dec(id2); say(" at "); say_hex(cb_[q]); say(" "); say_dec(w2); say("x"); say_dec(h2); say(" fmt "); say_dec(f2); say(" -> cleared with it, first at flip "); say_dec((i64)g_c5_ep); say("\n"); } } } } }
+    for (u32 i = 0; i < 4; i++) X->xf_col[i] = c[i];
+    X->xf_img = reg ? id : 0; X->xf_base = wbase; X->xf_fmt = fmt; X->xf_zero = zero ? 1u : 0u;
+    n322_note(wbase, cs, wbytes, fmt, w, h, reg ? 0 : 1, pat); n323_fb_add(wbase);
+    { static volatile u32 s_l; static u64 s_b[16]; u32 q = s_l, seen = 0; if (q > 16) q = 16; for (u32 i = 0; i < q; i++) if (s_b[i] == wbase) seen = 1;
+      if (!seen) { u32 i = __atomic_fetch_add(&s_l, 1, __ATOMIC_RELAXED); if (i < 16) { s_b[i] = wbase; say("  n322 FILL: dispatch "); say_hex(cs); say(" fills "); say_hex(wbase); say(" + "); say_dec((i64)fill); say(" bytes with a uniform pattern (first word "); say_hex(pat); say(rn == 2 ? ", pattern + constants buffers) = " : sg_ == 4 ? ", value-fill kernel: first dword of its parameter buffer) = " : ", one pattern buffer) = ");
+        say(reg ? "registered image " : "C5 alias "); say_dec((i64)(reg ? id : ali)); say(" "); say_dec(w); say("x"); say_dec(h); say(" fmt "); say_dec(fmt); say(" -> cleared after the dispatch, first at flip "); say_dec((i64)g_c5_ep); say("\n"); } } }
 }
 /* w47 R1 (--ngf-mem-reloc N, dev, default OFF; user approval 10.45, 9 Dec 2026): the game's loading-time GPU block copies at their DECLARED size.
    The game moves blocks of its streamed pool with one compute shader (code hash below; read from the game's own code in run p34a: thread
@@ -3643,6 +4202,7 @@ static int w47_rl_dispatch(NgfCb *c, u32 x, u32 y, u32 z) {   /* ngf_dispatch HO
         ngf_rec_put(c, &d); }
     w47_rl_note(&J, nch, nrec, c->key); return 1;
 }
+/* REGRESSION GUARD D16: missing / black ground. Cause: tessellation layout refused (33,900 draws). Fixed: n450. Check stranger_cut,ch1_cut before changing this (guards.py). */
 static u32 ngf_c5_dispatch_1(const NgfSt *s, u32 gx, u32 gy, u32 gz, u64 rloff, u64 rllen) {   /* w47 R1: rllen != 0 = one part of a block copy (bases + rloff, rllen bytes) */
     if (!g_ngf_c5_frame || g_c5_done || !g_c5_x || !g_nsh_on) return 0;
     c5_cnt(C5R_CSALL, 1);
@@ -3658,9 +4218,9 @@ static u32 ngf_c5_dispatch_1(const NgfSt *s, u32 gx, u32 gy, u32 gz, u64 rloff, 
     if (!bad && st != NV_READY) { bad = C5R_CSFAIL; c5_cs_failnote((u32)vx); }
     const NshVar *x = bad ? 0 : &g_nsh_var[vx];
     if (x && x->nbind > UDR_MAX_BINDINGS) bad = C5R_CSNB;
-    NgfC5W *cw = !bad && win ? (NgfC5W *)calloc(1, sizeof(NgfC5W)) : 0; if (cw) cw->cs = 1;   /* w46_mc5: a dispatch (seeds run before it) */
+    NgfC5W *cw = !bad && win ? (NgfC5W *)calloc(1, sizeof(NgfC5W)) : 0; if (cw) { cw->cs = 1; cw->ps = k->code; }   /* w46_mc5: a dispatch (seeds run before it); n308: ps = the compute shader's code (as n305) */
     if (!bad && win && !cw) bad = C5R_BFULL;
-    u32 sv = ~0u; u32 xrf_wn = 0, xrf_rn = 0; u64 xrf_wb = 0, xrf_rb = 0, xrf_rz = 0;
+    u32 sv = ~0u; u32 xrf_wn = 0, xrf_rn = 0; u64 xrf_wb = 0, xrf_rb = 0, xrf_rz = 0, xrf_wz = 0; u64 n323_rb[4] = {0, 0, 0, 0}, n323_rz[4] = {0, 0, 0, 0}, n323_ub = 0, n323_uz = 0; u32 n323_nub = 0; u64 n325_wb[4] = {0, 0, 0, 0}, n325_wz[4] = {0, 0, 0, 0};
     if (!bad) {
         u32 nb = x->nbind; const NgfStageUd *ud = &s->ud[0]; const NshProg *pp = &g_nsh_prog[x->prog];
         u32 (*shp)[8] = (u32 (*)[8])calloc(NSH_MAXB, 32); u16 shb[NSH_MAXB]; u64 vec = 0x5348415045ull; int unk = 0;
@@ -3668,8 +4228,9 @@ static u32 ngf_c5_dispatch_1(const NgfSt *s, u32 gx, u32 gy, u32 gz, u64 rloff, 
             const NshOrg *o = &x->org[j]; u32 w[8], ce = 0, rboff = 0; u64 rg = 0;
             int r = nsh_dc_words(ud, pp, o, w, &ce, &rg, &rboff);
             if (rllen && (r == DR_OK || r == DR_CE) && o->dwords >= 4 && x->b_type[j] == UDR_BIND_STORAGE_BUFFER) w47_rl_words(w, rloff, rllen);   /* w47 R1 HOOK (one line, --ngf-mem-reloc, dev, OFF) */
-            if (g_ngf_x_rtfill && cw && (r == DR_OK || r == DR_CE) && o->dwords >= 4 && x->b_type[j] == UDR_BIND_STORAGE_BUFFER) { u64 fs = (w[1] >> 16) & 0x3FFF, fb = (u64)w[0] | ((u64)(w[1] & 0xFFF) << 32), fn = fs ? fs * (u64)w[2] : (u64)w[2];   /* w46_m9_20 proof */
-                if (x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC)) { xrf_wn++; xrf_wb = fb; } else { xrf_rn++; xrf_rb = fb; xrf_rz = fn; } }
+            if ((g_ngf_x_rtfill || g_n322_fill) && cw && (r == DR_OK || r == DR_CE) && o->dwords >= 4 && x->b_type[j] == UDR_BIND_STORAGE_BUFFER) { u64 fs = (w[1] >> 16) & 0x3FFF, fb = (u64)w[0] | ((u64)(w[1] & 0xFFF) << 32), fn = fs ? fs * (u64)w[2] : (u64)w[2];   /* w46_m9_20 proof */
+                if (x->b_access[j] & (UDR_ACCESS_WRITE | UDR_ACCESS_ATOMIC)) { if (xrf_wn < 4) { n325_wb[xrf_wn] = fb; n325_wz[xrf_wn] = fn; } xrf_wn++; xrf_wb = fb; xrf_wz = fn; } else { if (xrf_rn < 4) { n323_rb[xrf_rn] = fb; n323_rz[xrf_rn] = fn; } xrf_rn++; xrf_rb = fb; xrf_rz = fn; } }
+            else if (g_n322_fill && cw && (r == DR_OK || r == DR_CE) && o->dwords >= 4 && x->b_type[j] == UDR_BIND_UNIFORM_BUFFER) { u64 fs = (w[1] >> 16) & 0x3FFF; n323_ub = (u64)w[0] | ((u64)(w[1] & 0xFFF) << 32); n323_uz = fs ? fs * (u64)w[2] : (u64)w[2]; n323_nub++; }   /* n323: for the detail lines only */
             if (cw) c5_bind(cw, x, j, r, w, o->dwords);
             u32 tyt = x->b_type[j], sc = (r == DR_OK || r == DR_CE) ? nsh_shape_canon(tyt, w, o->dwords) : 0;
             if (r == DR_OK || r == DR_CE) nsh_shape_words(tyt, w, o->dwords, shp[j]); else if (nsh_shunk_takes(o->src)) { nsh_shape_defw(tyt, shp[j], 0); sc = g_nsh_sh_dc[nsh_use_of(tyt)]; nsh_add(&g_nsh_shunk_n[o->src == UDR_SRC_GDS ? 0 : 1], 1); } else unk = 1;   /* w46_m9_18 */
@@ -3688,12 +4249,14 @@ static u32 ngf_c5_dispatch_1(const NgfSt *s, u32 gx, u32 gy, u32 gz, u64 rloff, 
     if (!bad && cw) { nm_bias_bind(cw); if (cw->bad) bad = cw->bad; }   /* P1b */
     u32 pid = 0; if (!bad) { pid = c5_cs_pipe(sv); if (!pid) bad = C5R_CSFAIL; }
     if (bad) { c5_cw_free(cw); c5_cnt(bad, 1); D.reason = bad; c5_diag(&D); return 0; }
-    NgfX X; h_memset(&X, 0, sizeof X); X.ep = (u32)g_c5_ep; X.kind = 4; X.pipe = pid; X.gxyz[0] = gx; X.gxyz[1] = gy; X.gxyz[2] = gz; X.ce = cw->ce; X.nsd = cw->nsd; X.sdt = cw->sdt; for (u32 i = 0; i < cw->nsd && i < 2; i++) { X.sds[i] = cw->sds[i]; X.sdd[i] = cw->sdd[i]; X.sdw[i] = cw->sdw[i]; X.sdh[i] = cw->sdh[i]; } D.pipe = sv; X.ps = k->code; D.psa = k->code;   /* w60_145: the CS address (solo by address) */
+    NgfX X; h_memset(&X, 0, sizeof X); X.ep = (u32)g_c5_ep; X.kind = 4; X.pipe = pid; X.n324_cs = k->code; X.gxyz[0] = gx; X.gxyz[1] = gy; X.gxyz[2] = gz; X.ce = cw->ce; X.nsd = cw->nsd; X.sdt = cw->sdt; for (u32 i = 0; i < cw->nsd && i < 2; i++) { X.sds[i] = cw->sds[i]; X.sdd[i] = cw->sdd[i]; X.sdw[i] = cw->sdw[i]; X.sdh[i] = cw->sdh[i]; } D.pipe = sv; X.ps = k->code; D.psa = k->code;   /* w60_145: the CS address (solo by address) */
     for (u32 i = 0; i < 16; i++) X.push[i] = (s->ud[0].sgm >> i & 1) ? s->ud[0].sg[i] : 0;
     if (cw->ce) c5_cnt(C5R_CE, 1);
     { u32 ns = 0; for (u32 j = 0; j < cw->nb; j++) { const UdrBinding *b = &cw->b[j];   /* w60_123 diag: storage images written (id0 / id1), first sampled image (did) */
         if (b->type == UDR_BIND_STORAGE_IMAGE && ns < 2) D.cid[ns++] = b->id; else if ((b->type == UDR_BIND_SAMPLED_IMAGE || b->type == UDR_BIND_COMBINED) && !D.did) D.did = b->id; } }
-    if (g_ngf_x_rtfill) c5_xrf_test(&X, xrf_wn, xrf_wb, xrf_rn, xrf_rb, xrf_rz);   /* w46_m9_20 proof */
+    if (g_n322_fill && !rllen) n322_fill_test(&X, k->code, gx, xrf_wn, xrf_wb, xrf_wz, xrf_rn, n323_rb, n323_rz, n323_nub, n323_ub, n323_uz);   /* n322 / n323 FILL IDENTITY */
+    if (g_n322_fill && !rllen) { for (u32 q_ = 0; q_ < xrf_wn && q_ < 4; q_++) n325_span(k->code, n325_wb[q_], n325_wz[q_], 1, xrf_wn); for (u32 q_ = 0; q_ < xrf_rn && q_ < 4; q_++) n325_span(k->code, n323_rb[q_], n323_rz[q_], 0, xrf_wn); }   /* n325 census (diagnostic) */
+    else if (g_ngf_x_rtfill) c5_xrf_test(&X, xrf_wn, xrf_wb, xrf_rn, xrf_rb, xrf_rz);   /* w46_m9_20 proof */
     D.reason = C5R_CSREC; X.dg = c5_diag(&D); u32 xi = 0;
     X.ncpb = cw->ncpb; for (u32 i = 0; i < 4; i++) { X.cpb0[i] = cw->cpb0[i]; X.cpbn[i] = cw->cpbn[i]; }   /* w60_193 */
     u64 w7h_[C5_LB], w7ih_ = 0; int w7on_ = g_w7_lc && w7_lc_alloc(); if (w7on_) w7_lc_hash(cw, 0, w7h_, &w7ih_);   /* audit w7 LATECHK */
@@ -3895,12 +4458,24 @@ static u32 c5_tpipe(const u32 *sv, u32 nst, const UdrPipelineCreate *pb, u32 icp
 /* w60_190d: the tessellation constants a stage's program reads (LS stride, CP stride, patches per group, output base, patch-constant
    bytes, patch-constant base, patch stride): found by their layout in any user-SGPR quad of the stage (the game's own data, from the
    user-data API arguments; programs keep them in different SGPRs, e.g. 8-11 or 4-7). Returns the quad + 1, 0 none. */
+/* n450 (agent GROUND, D16): the second layout of the same constants - the HS writes its own control points (stride d[1], multiple of 4,
+   may differ from the LS stride d[0]) after the LS records of the patch group: HS output base d[3] = patches x cp x LS stride, patch
+   output bytes d[6] = cp x d[1], patch-constant base d[5] = d[3] + patches x d[6]. Chapter 1 path / sanatorium approach (displaced
+   terrain and snow): 108 112 11 3564 64 7260 336, 132 144 9 3564 64 7452 432, 124 128 9 3348 64 6804 384. */
+static volatile u64 g_n450_hs[4];   /* [0] tessellated draws with this layout rejected (switch off), [1] taken into the tessellation path, [2] of them recorded, [3] patch constants not mapped */
+/* REGRESSION GUARD D16: missing / black ground. Cause: tessellation layout refused (33,900 draws). Fixed: n450. Check stranger_cut,ch1_cut before changing this (guards.py). */
+static int c5_tcb_hsw(const u32 *d, u32 icp, u32 ppt) {
+    return d[0] >= 16 && d[0] <= 240 && !(d[0] & 3) && d[1] >= 16 && d[1] <= 240 && !(d[1] & 3) && d[2] == ppt && ppt && icp
+        && d[3] == ppt * icp * d[0] && d[6] == icp * d[1] && d[5] == d[3] + ppt * d[6] && d[5] < 0x40000;
+}
+/* REGRESSION GUARD D16: missing / black ground. Cause: tessellation layout refused (33,900 draws). Fixed: n450. Check stranger_cut,ch1_cut before changing this (guards.py). */
 static u32 c5_tcb_find(const NgfStageUd *u, u32 icp, u32 ppt, u32 *cb) {
     for (u32 q = 0; q < 4; q++) { u32 r = q * 4; if (((u->sgm >> r) & 3) != 3) continue;
         u64 a = (u64)u->sg[r] | ((u64)(u->sg[r + 1] & 0xFFFF) << 32); u32 d[8];
         if (!a || !nsh_rd_ok(a, 32)) continue;
         mem_copy(d, (const void *)a, 32);
-        if (d[0] < 16 || d[0] > 240 || (d[0] & 3) || d[1] != d[0] || d[3] != 0 || d[2] != ppt || d[6] != icp * d[0] || d[5] != ppt * d[6]) continue;
+        if (d[0] < 16 || d[0] > 240 || (d[0] & 3) || d[1] != d[0] || d[3] != 0 || d[2] != ppt || d[6] != icp * d[0] || d[5] != ppt * d[6]) {
+            if (!(g_ngf_c5_probeps != 0x87f && c5_tcb_hsw(d, icp, ppt))) continue; }   /* n450 (agent GROUND, D16; switch 0x870): the second layout - the HS writes its own control points */
         for (u32 k = 0; k < 8; k++) cb[k] = d[k];
         return q + 1; }
     return 0;
@@ -3929,6 +4504,7 @@ static void w11_req_fetch(NshReq *q, u64 fa, u32 ci) {   /* the fetch code into 
     if (!fn || !(q->fetch = (u8 *)malloc(fn))) { w11_cnt(ci + 2); return; }
     mem_copy(q->fetch, fb, fn); q->fetch_bytes = fn; w11_cnt(ci + 1);
 }
+/* REGRESSION GUARD D16: missing / black ground. Cause: tessellation layout refused (33,900 draws). Fixed: n450. Check stranger_cut,ch1_cut before changing this (guards.py). */
 static void ngf_c5_tdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr) {
     if (!g_nsh_on || g_c5_done || !g_c5_x) return;
     c5_tcnt(C5T_SEEN); __atomic_fetch_add(&g_c5_tsf, 1, __ATOMIC_RELAXED);
@@ -3942,10 +4518,14 @@ static void ngf_c5_tdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
     if (!cbq) { c5_tcnt(C5T_CB); { const NgfStageUd *u = &s->ud[5]; u64 a = (u64)u->sg[8] | ((u64)(u->sg[9] & 0xFFFF) << 32); if (a && nsh_rd_ok(a, 32)) mem_copy(cb, (const void *)a, 32); }
         static u64 s_cbs[8]; static volatile u32 s_ncb; u32 seen = 0; for (u32 i = 0; i < 8; i++) if (s_cbs[i] == s->tess.hs) seen = 1;   /* dev diag: the first sets rejected here */
         if (!seen) { u32 i = __atomic_fetch_add(&s_ncb, 1, __ATOMIC_RELAXED); if (i < 8) { s_cbs[i] = s->tess.hs; char t[20]; say("  NGF C5 tess: constants rejected, HS 0x"); nsh_hex16(t, s->tess.hs); say(t); say(" DS 0x"); nsh_hex16(t, s->vs); say(t); say(" PS 0x"); nsh_hex16(t, s->ps); say(t); say(" cb");
-            for (u32 j = 0; j < 8; j++) { say(" "); say_dec((i64)cb[j]); } say("\n"); } }
+            for (u32 j = 0; j < 8; j++) { say(" "); say_dec((i64)cb[j]); } say(" | icp "); say_dec((i64)s->tess.icp); say(" ocp "); say_dec((i64)s->tess.ocp); say(" ppt "); say_dec((i64)s->tess.ppt); say(c5_tcb_hsw(cb, s->tess.icp, s->tess.ppt) ? " (n450: HS-written control points layout)" : ""); say("\n"); } }
+        if (c5_tcb_hsw(cb, s->tess.icp, s->tess.ppt)) __atomic_add_fetch(&g_n450_hs[0], 1, __ATOMIC_RELAXED);   /* n450 */
         return; }
     { u32 d[8]; if (c5_tcb_find(&s->ud[2], s->tess.icp, s->tess.ppt, d) && d[0] != stride) { c5_tcnt(C5T_CB); return; } }   /* the DS's copy (when found) must agree */
+    const u32 hsw = (cb[3] || cb[1] != cb[0]) ? 1u : 0u, ostride = hsw ? cb[1] : 0u, obase = hsw ? cb[3] : 0u;   /* n450: the HS writes its own control points (only accepted under switch 0x870) */
+    if (hsw) __atomic_add_fetch(&g_n450_hs[1], 1, __ATOMIC_RELAXED);
     u32 nloc = (stride + 15) / 16, icp = s->tess.icp, ep = (u32)g_nsh_flips + 1;
+    const u32 onloc = hsw ? (ostride + 15) / 16 : nloc, tfx = hsw ? ((ostride / 4) << 8 | (obase / 4) << 16) : 0u;   /* n450: G2SIn tess_flags bits 8-15 / 16-31 (gcn2spv.c nt_ostr / nt_obase) */
     int pl = nsh_prog_get(s->tess.ls, ep), ph = nsh_prog_get(s->tess.hs, ep), pd = nsh_prog_get(s->vs, ep), pp = s->ps ? nsh_prog_get(s->ps, ep) : -1;
     if (pl < 0 || ph < 0 || pd < 0 || (s->ps && pp < 0)) { c5_tcnt(C5T_PROG); return; }
     u64 lfa = 0, lfh = 0; u32 lfn = 0;   /* audit w11 W11-G1: the LS's fetch shader */
@@ -3958,11 +4538,12 @@ static void ngf_c5_tdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
     const u64 vbase = NSH_VER + 1000ull * (u64)g2s_native_guard + 100000ull * (u64)g2s_native_loopctl + 10000000ull * (u64)g2s_native_bias + 1000000000ull * (u64)g2s_invpos + 100000000000ull * (u64)g2s_native_spantab + 1000000000000ull * (u64)g2s_native_wext + 10000000000000ull * (u64)g2s_pkrtz + 100000000000000ull * (u64)g2s_native_sofs + 1000000000000000ull * (u64)g2s_native_pcf + 10000000000000000ull * G2S_N234_KEYBITS();   /* n234: gate bits (0 when all OFF) */   /* w4_shader S6: as ngf_shader.c (CS / tess / GS stage variants) */   /* w60_248 */   /* w60_218: + invariant position */
     const u32 ttp = (g_ngf_c5_tflip && (s->tess.topo == 2 || s->tess.topo == 3)) ? 5u - s->tess.topo : s->tess.topo;   /* w60_217 --ngf-c5-tess-flip (dev): output vertex order swapped */
     const u64 tsig = (u64)stride | (u64)icp << 16 | (u64)nloc << 24 | (u64)s->tess.part << 32 | (u64)ttp << 36;
+    const u64 tsigd = hsw ? ((u64)ostride | (u64)icp << 16 | (u64)onloc << 24 | (u64)s->tess.part << 32 | (u64)ttp << 36) : tsig;   /* n450: the DS reads the HS's records */
     const u32 lmax = g_ngf_c5_tl1 ? 0x3F800000u : s->tess.maxl, lmin = g_ngf_c5_tl1 ? 0x3F800000u : s->tess.minl;   /* --ngf-c5-tess-l1 (dev): every level 1 (stage isolation) */
     u32 tfl = g_w11_tfcull ? 1u : 0u, tpcb = 0, tpcn = 0;   /* audit w11 W11-T1 / W11-T2 (G2SIn tess_flags; 0 = keys and translation unchanged) */
     if (cb[4]) w11_cnt(6);
     if (g_w11_tpc) { tfl |= 2; u32 npc = (cb[4] + 15) / 16, dsd[8]; int dsok = !c5_tcb_find(&s->ud[2], icp, s->tess.ppt, dsd) || (dsd[4] == cb[4] && dsd[5] == cb[5]);
-        if (cb[4] && npc <= 30 && nloc + npc <= 32 && !(cb[4] & 3) && dsok) { tpcb = cb[5]; tpcn = cb[4]; w11_cnt(7); } else if (cb[4]) w11_cnt(8); }
+        if (cb[4] && npc <= 30 && onloc + npc <= 32 && !(cb[4] & 3) && dsok) { tpcb = cb[5]; tpcn = cb[4]; w11_cnt(7); } else if (cb[4]) { w11_cnt(8); if (hsw) __atomic_add_fetch(&g_n450_hs[3], 1, __ATOMIC_RELAXED); } }   /* (n450: onloc == nloc in the pass-through layout) */
     const u64 tfk = (u64)tfl | (u64)tpcn << 8 | (u64)tpcb << 32;
     /* the base variants, in order (each stage's bindings are numbered after the previous stage's: LS user data 0, LS 1.., HS user data, HS, DS, PS) */
     u32 bv[4], nst = (s->ps && !(g_ngf_c5_tnops && !pc.ncolor)) ? 4u : 3u, base = 1, ub[2];   /* w60_190f --ngf-c5-tess-nops (dev): depth-only draws without their PS (stage isolation) */
@@ -3975,10 +4556,12 @@ static void ngf_c5_tdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
             if (vx < 0 && (q = (NshReq *)calloc(1, sizeof *q))) { q->stage = UDRC_VS; q->prog = (u32)pl; q->ty = 1; q->ty_nvgpr = s->tess.ls_nvgpr; q->ty_nuser = s->tess.ls_nuser; q->ty_vcc = 3; if (lfh) w11_req_fetch(q, lfa, 0); } }
         else if (st == 1) { vk = nsh_m(nsh_m(nsh_m(nsh_m(nsh_m(vbase, g_nsh_prog[ph].code_hash), 0x54534853ull), tsig), (u64)s->tess.hs_nvgpr | (u64)s->tess.hs_nuser << 16 | (u64)base << 32), (u64)lmax | (u64)lmin << 32);
             if (tfk) vk = nsh_m(nsh_m(vk, 0x5731315446ull), tfk);   /* audit w11 */
+            if (tfx) vk = nsh_m(nsh_m(vk, 0x4E34353048ull), tfx);   /* n450 */
             vx = c5_tfind(vk);
             if (vx < 0 && (q = (NshReq *)calloc(1, sizeof *q))) { q->stage = UDRC_VS; q->prog = (u32)ph; q->ty = 1; q->ty_nvgpr = s->tess.hs_nvgpr; q->ty_nuser = s->tess.hs_nuser; q->ty_vcc = 3; } }
-        else if (st == 2) { vk = nsh_m(nsh_m(nsh_m(nsh_m(nsh_m(vbase, g_nsh_prog[pd].code_hash), 0x54534453ull), tsig), nsh_ty_vsig(&s->sh)), (u64)dd.fix_z | (u64)base << 32);
+        else if (st == 2) { vk = nsh_m(nsh_m(nsh_m(nsh_m(nsh_m(vbase, g_nsh_prog[pd].code_hash), 0x54534453ull), tsigd), nsh_ty_vsig(&s->sh)), (u64)dd.fix_z | (u64)base << 32);
             if (tfk & ~1ull) vk = nsh_m(nsh_m(vk, 0x5731315446ull), tfk & ~1ull);   /* audit w11 (the DS: patch constants only) */
+            if (tfx) vk = nsh_m(nsh_m(vk, 0x4E34353044ull), tfx);   /* n450 */
             vx = c5_tfind(vk);
             if (vx < 0) q = nsh_make_req(UDRC_VS, (u32)pd, dd.fix_z, 0, s, 0, 0); }
         else { const u32 zo = s->sh.ps_zorder, kill = s->sh.ps_kill, zexp = s->sh.ps_zexp, zw = s->ts.z_write, early = ((zo == 1 || zo == 3) && !zexp && !(kill && zw)) ? 1u : 0u;
@@ -3986,7 +4569,8 @@ static void ngf_c5_tdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
             vx = c5_tfind(vk);
             if (vx < 0) q = nsh_make_req(UDRC_PS, (u32)pp, 0, early, s, 0, 0); }
         if (q) { q->base = base; if (st < 3) { q->tmode = 5 + st; q->tstride = stride; q->tcp = icp; q->tocp = icp; q->tnloc = nloc; q->tmaxl = lmax; q->tminl = lmin; q->tpart = s->tess.part; q->ttopo = ttp; }
-            if (st == 1 || st == 2) { q->tflags = st == 1 ? tfl : (tfl & 2); q->tpcb = tpcb; q->tpcn = tpcn; } }   /* audit w11 */
+            if (st == 1 || st == 2) { q->tflags = (st == 1 ? tfl : (tfl & 2)) | tfx; q->tpcb = tpcb; q->tpcn = tpcn; }   /* audit w11 */
+            if (st == 2 && hsw) { q->tstride = ostride; q->tnloc = onloc; } }   /* n450: the DS's control-point records are the HS's */
         if (vx < 0) vx = c5_tvar(vk, q); else if (q) { free(q->fetch); free(q); }
         if (vx < 0) { c5_tcnt(C5T_FAIL); return; }
         int r = c5_tstate((u32)vx); if (r == 1 && win && g_w50_tw) { c5_pw_wait(1, (u32)vx); r = c5_tstate((u32)vx); g_w50_twn[r == 0 ? 0 : 1]++; }   /* n209 TESSWAIT (dev, OFF): wait as a non-tess draw does */
@@ -4042,7 +4626,7 @@ static void ngf_c5_tdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
     if (!pid || !tpc) { c5_cw_free(cw); c5_tcnt(C5T_PIPE); return; }
     if (g_w50_tsr && (w50_tf_isretry(pid) || w50_tlv_hit(sv, nst))) { c5_cw_free(cw); u64 n_ = g_w50_tsrn++; w50_tsr_say(n_, s, &pc, kind, count, nst); return; }   /* n212 TSKIPR (dev diagnostic); n213: also draws using a stage the A10 load made resident */
     u64 r0 = g_c5_n[C5R_REC]; c5_end_t(cw, s, 0, 0, kind, count, off, iaddr, tpc, pid); c5_cw_free(cw);
-    if (g_c5_n[C5R_REC] != r0) { c5_tcnt(C5T_REC); if (tfl & 1) w11_cnt(9); }
+    if (g_c5_n[C5R_REC] != r0) { c5_tcnt(C5T_REC); if (tfl & 1) w11_cnt(9); if (hsw) __atomic_add_fetch(&g_n450_hs[2], 1, __ATOMIC_RELAXED); }
 }
 static void c5_tess_report(void) {
     if (!g_ngf_c5_tdraw) return;
@@ -4058,6 +4642,8 @@ static void c5_tess_report(void) {
     say("        w11 TESS: draws whose LS calls a fetch shader "); say_dec((i64)g_w11_n[0]); say(" (given its code, --ngf-c5-stage-fetch "); say_dec((i64)g_w11_n[1]); say(", not readable "); say_dec((i64)g_w11_n[2]);
     say("); draws with HS -> DS patch constants "); say_dec((i64)g_w11_n[6]); say(" (DS reads of them return 0 unless mapped; mapped, --ngf-c5-tess-pc "); say_dec((i64)g_w11_n[7]); say(", not mapped "); say_dec((i64)g_w11_n[8]);
     say("); recorded with outer factors <= 0 culling (--ngf-c5-tess-tfcull) "); say_dec((i64)g_w11_n[9]); say("\n");   /* audit w11 */
+    say("        n450 HSCP (switch 0x870 "); say(g_ngf_c5_probeps != 0x87f ? "ON (n371 default; 0x87f = off)" : "off"); say("): tessellated draws whose HS writes its own control points - rejected (layout not accepted) "); say_dec((i64)g_n450_hs[0]);
+    say(", taken into the tessellation path "); say_dec((i64)g_n450_hs[1]); say(", recorded "); say_dec((i64)g_n450_hs[2]); say(", patch constants not mapped "); say_dec((i64)g_n450_hs[3]); say("\n");   /* n450 (agent GROUND, D16) */
 }
 /* ---- w60_214 (--ngf-gs, dev, off): geometry-shader draws (VGT stages ES + GS + copy VS) drawn as a native Vulkan VS -> GS -> FS
    pipeline. The ES becomes the vertex shader, the GS a geometry shader (gcn2spv gsn_mode 1 / 2); the copy VS is not drawn: its exports
@@ -4069,25 +4655,30 @@ static const char *const g_c5_gnm[C5G_N] = {"geometry-shader draws seen", "in th
     "recorded", "pipelines made"};
 static volatile u64 g_c5_gn[C5G_N];
 static void c5_gcnt(u32 r) { __atomic_add_fetch(&g_c5_gn[r], 1, __ATOMIC_RELAXED); }
+/* REGRESSION GUARD FUR: missing fur. Cause: geometry-shader draws not made. Fixed: gs accepted. Check ch1_path before changing this (guards.py). */
 static u32 c5_g_of_t(u32 why) { return why == C5T_PEND ? C5G_PEND : why == C5T_UNRES ? C5G_UNRES : why == C5T_NBIND ? C5G_NBIND : why == C5T_UDF ? C5G_UDF : C5G_FAIL; }
 /* the copy VS analysis, once per program (code hash) */
 enum { C5_GM_N = 128 };
-typedef struct { u64 h; int ncomp; u32 maxv, nparam; u16 map[4 + 4 * 32]; const char *why; } C5Gm;
+typedef struct { u64 h; int ncomp; u32 maxv, nparam; u16 map[4 + 4 * 32]; const char *why; u32 so; } C5Gm;   /* n453: so = the copy VS also stores the position to the stream-out buffer */
+static struct { u64 a; u32 n, fl; } g_n456_w[256]; static volatile u32 g_n456_wi; static volatile u64 g_n456_c[8];   /* n456 SOCHK (0x873): recorded stream-out windows, checked in game RAM one flip later: [0] windows checked, [1] triangles, [2] flag 0 (touches), [3] flag 1 (culled), [4] other flag, [5] windows all zero, [6] not readable */
+static volatile u64 g_n453_n[8];   /* n453 SO: [0] stream-out draws seen, [1] switch off (dropped as before), [2] no buffer state / descriptor, [3] window not usable, [4] binding numbers, [5] recorded, [6] not recorded after the binding was added */
 static C5Gm g_c5_gm[C5_GM_N]; static u32 g_c5_ngm;
 static const C5Gm *c5_gmap(const NshProg *pg) {
     c5_lock(); for (u32 i = 0; i < g_c5_ngm; i++) if (g_c5_gm[i].h == pg->code_hash) { const C5Gm *m = &g_c5_gm[i]; c5_unlock(); return m; } c5_unlock();
     C5Gm m; h_memset(&m, 0, sizeof m); m.h = pg->code_hash; m.maxv = 0;
     m.ncomp = g2s_gsn_copymap((const u32 *)pg->code, pg->code_bytes / 4, &m.maxv, m.map, &m.nparam, &m.why);
+    if (m.nparam & G2S_GSN_SO) { m.nparam &= ~G2S_GSN_SO; m.so = 1; }   /* n453 */
     c5_lock(); const C5Gm *r = 0;
     for (u32 i = 0; i < g_c5_ngm; i++) if (g_c5_gm[i].h == m.h) r = &g_c5_gm[i];
     if (!r && g_c5_ngm < C5_GM_N) { g_c5_gm[g_c5_ngm] = m; r = &g_c5_gm[g_c5_ngm++];
-        say("  NGF C5 GS: copy VS 0x"); { char t[20]; nsh_hex16(t, pg->addr); say(t); } say(m.ncomp > 0 ? " mapped: components " : " NOT mapped: "); if (m.ncomp > 0) { say_dec((i64)m.ncomp); say(" maxv "); say_dec((i64)m.maxv); say(" params "); say_dec((i64)m.nparam); } else say(m.why ? m.why : "?"); say("\n"); }
+        say("  NGF C5 GS: copy VS 0x"); { char t[20]; nsh_hex16(t, pg->addr); say(t); } say(m.ncomp > 0 ? " mapped: components " : " NOT mapped: "); if (m.ncomp > 0) { say_dec((i64)m.ncomp); say(" maxv "); say_dec((i64)m.maxv); say(" params "); say_dec((i64)m.nparam); if (m.so) say(" + stream-out store of the position (n453)"); } else say(m.why ? m.why : "?"); say("\n"); }
     c5_unlock();
     if (!r) { static C5Gm full; full = m; return &full; }   /* (table full: not cached) */
     return r;
 }
-static u32 c5_gpipe(const u32 *sv, u32 nst, const UdrPipelineCreate *pb, const u32 *ubind, u32 maxv, u32 ocomp, const UdrPipelineCreate **out) {
-    u64 key = nsh_hb(0x47534950ull + maxv * 4096ull + ocomp, pb, (u64)((const u8 *)&pb->nbind - (const u8 *)pb));
+/* REGRESSION GUARD FUR: missing fur. Cause: geometry-shader draws not made. Fixed: gs accepted. Check ch1_path before changing this (guards.py). */
+static u32 c5_gpipe(const u32 *sv, u32 nst, const UdrPipelineCreate *pb, const u32 *ubind, u32 maxv, u32 ocomp, const UdrPipelineCreate **out, int so) {
+    u64 key = nsh_hb(0x47534950ull + maxv * 4096ull + ocomp + (so ? 1ull << 40 : 0), pb, (u64)((const u8 *)&pb->nbind - (const u8 *)pb));
     key = nsh_m(nsh_m(nsh_m(key, pb->depth_bias), (u64)nsh_bits(pb->bias_constant) | (u64)nsh_bits(pb->bias_slope) << 32), nsh_bits(pb->bias_clamp));
     for (u32 i = 0; i < nst; i++) key = nsh_m(key, (u64)g_nsh_var[sv[i]].key);
     if (g_w50_tr) w50_tpin(sv, nst);   /* n209 TESSRETRY: the stages' SPIR-V stays in memory (one reference each, kept) */
@@ -4101,6 +4692,7 @@ static u32 c5_gpipe(const u32 *sv, u32 nst, const UdrPipelineCreate *pb, const u
         for (u32 i = 0; i < nst && ok; i++) { const NshVar *x = &g_nsh_var[sv[i]]; if (!x->words || !x->nwords) { ok = 0; wmiss = 1; if (g_w50_tr) { nsh_lock(); NshVar *xw = &g_nsh_var[sv[i]]; if (xw->state == NV_READY && !xw->words) { xw->state = NV_ONDISK; } nsh_unlock(); (void)c5_tstate(sv[i]); g_w50_ttrn[3]++; } break; }   /* n209: words freed (NV_ONDISK) - n211: or never loaded (SP-1 recipe variant: READY from its recipe, words 0) -> marked on-disk, c5_tstate queues the load */
             for (u32 j = 0; j < x->nbind; j++) { if (n >= UDR_MAX_BINDINGS) { ok = 0; break; }
                 G->base.bind[n].binding = x->b_binding[j]; G->base.bind[n].type = x->b_type[j]; G->base.bind[n].stages = 1u << stg[i]; G->base.bind[n].access = x->b_access[j]; n++; } }
+        if (so && ok) { if (n >= UDR_MAX_BINDINGS) ok = 0; else { G->base.bind[n].binding = G2S_SO_BINDING; G->base.bind[n].type = UDR_BIND_STORAGE_BUFFER; G->base.bind[n].stages = 1u << UDR_STAGE_GS; G->base.bind[n].access = UDR_ACCESS_WRITE; n++; } }   /* n453: the stream-out window */
         n = nsh_bias_add(G->base.bind, n, (1u << UDR_STAGE_VS) | (1u << UDR_STAGE_PS) | (1u << UDR_STAGE_GS));
         G->base.nbind = n; }
     if (ok) {
@@ -4125,6 +4717,7 @@ static u32 c5_gpipe(const u32 *sv, u32 nst, const UdrPipelineCreate *pb, const u
     *out = pc; return pid;
 }
 static volatile u64 g_w50_gsw[2];   /* n228 GSWAIT: GS base-stage waits that made the stage ready / still pending */
+/* REGRESSION GUARD FUR: missing fur. Cause: geometry-shader draws not made. Fixed: gs accepted. Check ch1_path before changing this (guards.py). */
 static void ngf_c5_gdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr) {
     if (!g_nsh_on || g_c5_done || !g_c5_x) return;
     c5_gcnt(C5G_SEEN);
@@ -4137,7 +4730,7 @@ static void ngf_c5_gdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
         if (!cnt || cnt > 32) { w11_cnt(12); c5_gcnt(C5G_INST); return; }   /* (32 = the Vulkan minimum of maxGeometryShaderInvocations) */
         ginst = cnt; }
     if (s->gsn.so & 0xF) w11_cnt(13);   /* audit w11 W11-G3: stream-out enabled - its buffer writes are not emulated (always counted) */
-    const u32 gfl = (g_w11_gss0 && !(s->gsn.so & 0x8000007Fu)) ? 1u : 0u;   /* --ngf-gs-s0: no stream-out, RAST_STREAM 0, no stream mask */
+    u32 gfl = (g_w11_gss0 && !(s->gsn.so & 0x8000007Fu)) ? 1u : 0u;   /* --ngf-gs-s0: no stream-out, RAST_STREAM 0, no stream mask */
     if (s->ts.topo_ok != 1) { c5_gcnt(C5G_STATE); return; }
     u32 vpp = s->ts.topo == UDR_TOPO_POINTS ? 1u : (s->ts.topo == UDR_TOPO_LINES || s->ts.topo == UDR_TOPO_LINESTRIP) ? 2u : 3u;
     u32 ep = (u32)g_nsh_flips + 1;
@@ -4149,6 +4742,22 @@ static void ngf_c5_gdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
         if (g_w11_sfetch && (!w11_fetch_ptr(&s->ud[4], g_nsh_prog[pe].fetch_reg, &efa) || !nsh_fetch_hash(efa, ep, &efh, &efn))) { w11_cnt(5); c5_gcnt(C5G_FETCH); return; } }
     const C5Gm *gm = c5_gmap(&g_nsh_prog[pv]);
     if (gm->ncomp <= 0) { c5_gcnt(C5G_COPY); return; }
+    /* n453 (agent GROUND, switch 0x873; kb/recon/SUBSYSTEMS/decals.md): a copy VS that stores the position to the stream-out buffer. Every input triangle
+       writes 48 bytes (3 emitted vertices x 4 dwords) in input order, so the geometry stage writes them itself: storage buffer = the game's stream-out
+       window [buffer base + start offset, + triangles x 48), a GPU-written range like a compute output (written back to game RAM by the write-back). */
+    u64 soa = 0; u32 son = 0;
+    /* REGRESSION GUARD DECAL (n431): the decal stream-out draws are drawn natively (before: refused). 0x881 = old behaviour (control). */
+    if (gm->so) { __atomic_add_fetch(&g_n453_n[0], 1, __ATOMIC_RELAXED);
+        if (NGF_SO_OFF(g_ngf_c5_probeps)) { __atomic_add_fetch(&g_n453_n[1], 1, __ATOMIC_RELAXED); c5_gcnt(C5G_COPY); return; }   /* switch off: not drawn, as before */
+        const NgfStageUd *uv = &s->ud[2]; u64 tp = (uv->sgm & 0xC) == 0xC ? ((u64)uv->sg[2] | (u64)uv->sg[3] << 32) : 0, sb = 0;   /* VS stage user SGPR 2 / 3 -> stream-out buffer table, V# 0 */
+        if (tp && !(tp & 3) && mem_ok(tp, 16)) { const u32 *vw = (const u32 *)tp; sb = (u64)vw[0] | (u64)(vw[1] & 0xFFu) << 32; }
+        u32 ntri = count / 3, wb = s->gsn.so_size > s->gsn.so_off ? (s->gsn.so_size - s->gsn.so_off) * 4u : 0;
+        { static volatile u32 s_l; if (__atomic_add_fetch(&s_l, 1, __ATOMIC_RELAXED) <= 12) { say("  n453 SO draw: table "); say_hex(tp); say(" base "); say_hex(sb); say(" size dw "); say_dec((i64)s->gsn.so_size); say(" stride dw "); say_dec((i64)s->gsn.so_stride);
+            say(" offset dw "); say_dec((i64)s->gsn.so_off); say(" count "); say_dec((i64)count); say(" kind "); say_dec((i64)kind); say(" vpp "); say_dec((i64)(s->ts.topo == UDR_TOPO_POINTS ? 1 : 3)); say(" maxv "); say_dec((i64)gm->maxv); say(" so cfg "); say_hex(s->gsn.so); say("\n"); } }
+        if (!sb || !wb || s->gsn.so_stride != 4) { __atomic_add_fetch(&g_n453_n[2], 1, __ATOMIC_RELAXED); c5_gcnt(C5G_COPY); return; }
+        soa = sb + (u64)s->gsn.so_off * 4; son = ntri * 48u < wb ? ntri * 48u : wb;
+        if (!ntri || gm->maxv != 3 || (soa & 3) || !nm_cand(soa, son, UDR_BIND_STORAGE_BUFFER)) { __atomic_add_fetch(&g_n453_n[3], 1, __ATOMIC_RELAXED); c5_gcnt(C5G_COPY); return; } }
+    if (soa) gfl |= 2u;   /* n453: the geometry stage writes the stream-out window (gcn2spv gsn_flags bit 1) */
     u32 esdw = g2s_gsn_esdwords((const u32 *)g_nsh_prog[pe].code, g_nsh_prog[pe].code_bytes / 4);
     if (!esdw || esdw > 64) { c5_gcnt(C5G_ES); return; }
     u32 nloc = (esdw + 3) / 4, maxv = gm->maxv, ncomp = (u32)gm->ncomp, oprim = s->gsn.oprim > 2 ? 2u : s->gsn.oprim, ocomp = 4u * (1u + gm->nparam);
@@ -4186,6 +4795,7 @@ static void ngf_c5_gdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
         base += g_nsh_var[vx].nbind + (st == 0 ? 1u : 0u);   /* (after the ES: the GS's user-data binding) */
     }
     if (base > UDR_MAX_BINDINGS) { c5_gcnt(C5G_NBIND); return; }
+    if (soa && base > G2S_SO_BINDING) { __atomic_add_fetch(&g_n453_n[4], 1, __ATOMIC_RELAXED); c5_gcnt(C5G_NBIND); return; }   /* n453: binding 45 must be free */
     nsh_shape_init();
     NgfC5W *cw = win ? (NgfC5W *)calloc(1, sizeof(NgfC5W)) : 0; if (cw) cw->ps = s->ps;
     if (win && !cw) { c5_gcnt(C5G_FAIL); return; }
@@ -4205,13 +4815,19 @@ static void ngf_c5_gdraw(const NgfSt *s, u8 kind, u32 count, u32 off, u64 iaddr)
     }
     if (!why && cw && cw->bad) why = cw->bad == C5R_UNRES ? C5T_UNRES : C5T_FAIL;
     if (!win) { c5_cw_free(cw); if (why) c5_gcnt(c5_g_of_t(why)); return; }   /* outside the window: translation warm-up only */
+    if (!why && soa) {   /* n453: the stream-out window as a written span candidate (resolved at submission like a compute output; placeholder = the ring's zero region) */
+        if (cw->nb >= C5_LB) why = C5T_NBIND;
+        else { UdrBinding b; h_memset(&b, 0, sizeof b); b.type = UDR_BIND_STORAGE_BUFFER; b.id = g_c5_ring; b.offset = 0; b.range = C5_ALIGN; b.binding = G2S_SO_BINDING;
+            cw->src[cw->nb] = 0; cw->srcn[cw->nb] = 0; cw->sn[cw->nb] = 0; cw->na[cw->nb] = soa; cw->nl[cw->nb] = son | 0x80000000u; cw->b[cw->nb++] = b; c5_cnt(C5R_GPUW, 1); } }
     if (why) { c5_cw_free(cw); c5_gcnt(c5_g_of_t(why)); return; }
     w50_twords(sv, nst, win);   /* n212 TWORDS */
-    const UdrPipelineCreate *gpc = 0; u32 pid = c5_gpipe(sv, nst, &pc, ub, maxv, ocomp, &gpc);
+    const UdrPipelineCreate *gpc = 0; u32 pid = c5_gpipe(sv, nst, &pc, ub, maxv, ocomp, &gpc, soa != 0);
     if (!pid || !gpc) { c5_cw_free(cw); c5_gcnt(C5G_PIPE); return; }
     if (g_w50_tsr && (w50_tf_isretry(pid) || w50_tlv_hit(sv, nst))) { c5_cw_free(cw); u64 n_ = g_w50_tsrn++; w50_tsr_say(n_, s, &pc, kind, count, nst); return; }   /* n212 TSKIPR (dev diagnostic); n213: also draws using a stage the A10 load made resident */
     u64 r0 = g_c5_n[C5R_REC]; c5_end_t(cw, s, 0, 0, kind, count, off, iaddr, gpc, pid); c5_cw_free(cw);
-    if (g_c5_n[C5R_REC] != r0) { c5_gcnt(C5G_REC); if (ginst > 1) w11_cnt(11); if (gfl) w11_cnt(14); }
+    if (soa) __atomic_add_fetch(&g_n453_n[g_c5_n[C5R_REC] != r0 ? 5 : 6], 1, __ATOMIC_RELAXED);
+    if (soa && g_c5_n[C5R_REC] != r0) { u32 wi = __atomic_fetch_add(&g_n456_wi, 1, __ATOMIC_RELAXED) & 255; g_n456_w[wi].a = soa; g_n456_w[wi].n = son; g_n456_w[wi].fl = (u32)g_ngf_flips; }   /* n456 */
+    if (g_c5_n[C5R_REC] != r0) { c5_gcnt(C5G_REC); if (ginst > 1) w11_cnt(11); if (gfl & 1) w11_cnt(14); }
 }
 static void c5_gs_report(void) {
     if (!g_ngf_gs) return;
@@ -4223,6 +4839,9 @@ static void c5_gs_report(void) {
     say("        w11 GS: draws whose ES calls a fetch shader "); say_dec((i64)g_w11_n[3]); say(" (given its code, --ngf-c5-stage-fetch "); say_dec((i64)g_w11_n[4]); say(", not readable "); say_dec((i64)g_w11_n[5]);
     say("); GS instancing draws "); say_dec((i64)g_w11_n[10]); say(" (largest count "); say_dec((i64)g_w11_n[15]); say("; recorded as invocations, --ngf-gs-inst "); say_dec((i64)g_w11_n[11]); say(", count 0 / over 32 "); say_dec((i64)g_w11_n[12]);
     say("); stream-out enabled (NOT emulated) "); say_dec((i64)g_w11_n[13]); say("; recorded with --ngf-gs-s0 "); say_dec((i64)g_w11_n[14]); say("\n");   /* audit w11 */
+    say("        n456 SOCHK: windows checked in game RAM one flip later "); say_dec((i64)g_n456_c[0]); say(", triangles "); say_dec((i64)g_n456_c[1]); say(", flag 0 (touches the decal) "); say_dec((i64)g_n456_c[2]); say(", flag 1 (culled) "); say_dec((i64)g_n456_c[3]); say(", other flag "); say_dec((i64)g_n456_c[4]); say(", windows all zero "); say_dec((i64)g_n456_c[5]); say(", not readable "); say_dec((i64)g_n456_c[6]); say("\n");
+    say("        n453 SO (0x881 = off: "); say(NGF_SO_OFF(g_ngf_c5_probeps) ? "off" : "ON"); say("): stream-out draws seen "); say_dec((i64)g_n453_n[0]); say(", switch off (not drawn) "); say_dec((i64)g_n453_n[1]); say(", no buffer state / descriptor "); say_dec((i64)g_n453_n[2]);
+    say(", window not usable "); say_dec((i64)g_n453_n[3]); say(", binding numbers "); say_dec((i64)g_n453_n[4]); say(", recorded "); say_dec((i64)g_n453_n[5]); say(", binding added but not recorded "); say_dec((i64)g_n453_n[6]); say("\n");
     for (u32 i = 0; i < g_c5_ngm && i < 32; i++) { const C5Gm *m = &g_c5_gm[i]; if (m->ncomp > 0) continue; say("        copy VS not mapped: "); say(m->why ? m->why : "?"); say("\n"); }
 }
 /* ngf_submit.c: the draw lists of one submitted command buffer, in submission order */
@@ -4253,6 +4872,7 @@ static void ngf_c5_submit(const NgfDraw *d, u32 n) {
         if (!on) { g_c5_n[C5R_SUBOUT]++; { u32 xs0 = (d[i].xi - 1) & (C5_X_N - 1); if (!g_ngf_c5_recyc || !g_c5_xgen || g_c5_xgen[xs0] == (u16)((d[i].xi - 1) >> 16)) nm_rf_close_l(&g_c5_x[xs0].rep, 0); } continue; }   /* recorded, but submitted with another frame (w60_254 R30: never executed) */
         if (g_c5_nord < C5_X_N) { u32 xs = (d[i].xi - 1) & (C5_X_N - 1);
             if (g_ngf_c5_recyc && g_c5_xgen && (g_c5_xgen[xs] != (u16)((d[i].xi - 1) >> 16) || (u64)g_c5_x[xs].ep < g_c5_fle)) { g_c5_n[C5R_XRECY]++; continue; }   /* w60_215: slot reused */
+            g_c5_x[xs].n325_ck = g_n325_ck; g_c5_x[xs].n325_sk = g_n325_sk; g_c5_x[xs].n325_li = i;   /* n325 UIORD (diagnostic) */
             g_c5_ord[g_c5_nord++] = xs + 1; g_c5_n[C5R_SUB]++; } else { if (g_ngf_p1cr) g_c5_n[C5R_P1ORDF]++; { u32 xs0 = (d[i].xi - 1) & (C5_X_N - 1); if (!g_ngf_c5_recyc || !g_c5_xgen || g_c5_xgen[xs0] == (u16)((d[i].xi - 1) >> 16)) nm_rf_close_l(&g_c5_x[xs0].rep, 0); } } }   /* w60_254 R30: not executed */   /* P1c-R R23 (gate) */
     u32 k1 = g_c5_nord;
     c5_unlock();
@@ -4296,9 +4916,14 @@ static void ngf_c5_submit(const NgfDraw *d, u32 n) {
                 if (cl == 0) { __atomic_add_fetch(&g_w50_dgh[1][lb_], 1, __ATOMIC_RELAXED);
                     if (g_w50_dgen && g_w50_dgk) { __atomic_add_fetch(&g_w50_dgn[0], 1, __ATOMIC_RELAXED);   /* n248 RMIR-DGEN: learn - these spans take draw-call copies from now on */
                         for (u64 si = q->base >> NM_SH; si <= (q->base + q->bytes - 1) >> NM_SH; si++) { u32 h_ = (u32)(si & 65535); if (g_w50_dgk[h_] != si + 1) { g_w50_dgk[h_] = si + 1; __atomic_add_fetch(&g_w50_dgn[1], 1, __ATOMIC_RELAXED); } } } }
+                /* n360 (experiment, 24 Dec; D12 with rule 1 of the version map in place): beyond the first 64 lines, every binding served by the
+                   draw-call copy whose game bytes changed before the submit is listed from flip 1500 on (up to 12000 lines). */
+                { static u32 n349_dl; if (cl == 1 && g_c5_fl >= 1500 && g_w50_dsbl >= 64 && n349_dl < 12000) { n349_dl++; g_w50_dsbl = 63; } }
                 if (g_w50_dsbl < 64) { g_w50_dsbl++; char t_[20]; say("  n247 DRAWSUB CHANGED flip "); say_dec((i64)g_c5_fl); say(" rec-ep "); say_dec((i64)X->ep); say(cl == 0 ? " RMIR(submit-read)" : cl == 1 ? " DRAWCOPY" : " OTHER");
                     nsh_hex16(t_, X->ps); say(" ps 0x"); say(t_ + 7); say(" binding "); say_dec(g_c5_b[i].binding); nsh_hex16(t_, q->base); say(" a 0x"); say(t_ + 6); say(" bytes "); say_dec((i64)q->bytes); say("\n"); } } } }
-    nm_submit(k0, k1);   /* w60_194 P1a: span decisions of the records that execute, in submission order (before the re-copy) */
+    vmap_submit();   /* n356: the resource-version map takes the CPU writes of this submit interval (shadow mode) */
+    nm_submit(k0, k1); if (g_nm_shift) { k0 = k0 > g_nm_shift ? k0 - g_nm_shift : 0; k1 -= g_nm_shift; }   /* n614: executed records left the list */
+    /* w60_194 P1a: span decisions of the records that execute, in submission order (before the re-copy) */
     if (g_w47_bufchk) w47_bc_submit(k0, k1);   /* w47 G1 (--ngf-bufchk, dev, OFF; hashes only) */
     if (g_ngf_c5_recopy) for (u32 k = k0; k < k1; k++) { const NgfX *X = &g_c5_x[g_c5_ord[k] - 1];   /* outside the lock (backpressure) */
         if ((u64)X->ep < g_c5_fep) continue;
@@ -4352,6 +4977,31 @@ static void c5_say_reasons(void) {
       say("; images from game memory asked for over a GPU-written base "); say_dec((i64)n_[6]); say(" (refused, --ngf-c5-dtgpuw "); say(g_w10_dtgpuw ? "ON" : "off"); say(": "); say_dec((i64)n_[7]); say(")");
       say("; T# swizzle dropped (--ngf-c5-aliasswz "); say(g_w10_aliasswz ? "ON: kept" : "off"); say("): alias bindings "); say_dec((i64)n_[8]); say(", twin bindings "); say_dec((i64)n_[9]);
       say("; depth-format reads of a depth base with no twin "); say_dec((i64)n_[10]); say(", twin lookups past a twin whose base identity changed "); say_dec((i64)n_[11]); say("\n"); }
+    { static const char *const wy[10] = {"registered image cleared", "alias cleared at execution", "NOT applied: pattern not uniform", "NOT applied: pattern not readable / not one read-only buffer", "NOT applied: format (depth, block, or a non-zero pattern with no conversion)", "NOT applied: fill smaller than the surface", "NOT applied: a volume lies at this memory", "NOT applied: source longer than a pattern (a copy; pattern field = source bytes)", "NOT applied: the image was never a render / storage target (pattern field = source bytes)", "NOT applied: one small read-only buffer, uniform, but the kernel is not the pattern fill (its parameters; pattern field 0 = all zero)"};
+      say("      n322 FILL IDENTITY: dispatches with exactly one written buffer "); say_dec((i64)g_n322_c[0]); say("; the buffer starts at memory a registered image owns "); say_dec((i64)g_n322_c[1]); say(", only a C5 alias owns "); say_dec((i64)g_n322_c[2]); say(", only a volume "); say_dec((i64)g_n322_c[6]); say(", no image "); say_dec((i64)g_n322_c[7]);
+      say(" | clears executed: registered image "); say_dec((i64)g_n322_c[8]); say(", last-writer alias "); say_dec((i64)g_n322_c[9]); say(" | not applied: pattern not uniform "); say_dec((i64)g_n322_c[3]); say(", pattern not readable "); say_dec((i64)g_n322_c[4]); say(", format "); say_dec((i64)g_n322_c[5]); say(", fill smaller than the surface "); say_dec((i64)g_n322_c[10]); say(", image never a render target "); say_dec((i64)g_n322_c[11]); say(" | fills recognised: one pattern buffer "); say_dec((i64)g_n323_c[0]); say(", pattern + constants buffers "); say_dec((i64)g_n323_c[1]); say(", value-fill kernel (first dword of its parameter buffer) "); say_dec((i64)g_n323_c[2]); say("\n");
+      say("      n326 COVERED IMAGES: other rendered-to images inside a zero fill, recorded "); say_dec((i64)g_n326_c[0]); say(" | not taken: no registry image "); say_dec((i64)g_n326_c[1]); say(", not fully covered / depth / block format "); say_dec((i64)g_n326_c[2]); say(", more than three "); say_dec((i64)g_n326_c[3]); say(" | clears executed: registry image "); say_dec((i64)g_n326_c[4]); say(", last-writer alias "); say_dec((i64)g_n326_c[5]); say("\n");
+      u32 nk = g_n322_kn < 64 ? g_n322_kn : 64; for (u32 i = 0; i < nk; i++) { const N322K *k = &g_n322_k[i]; say("        n322 fill at "); say_hex(k->base); say(" + "); say_dec((i64)k->bytes); say(" by dispatch "); say_hex(k->cs); say(" image "); say_dec(k->w); say("x"); say_dec(k->h); say(" fmt "); say_dec(k->fmt);
+          say(" pattern "); say_hex(k->pat); say(" x "); say_dec(k->n); say(" flips "); say_dec(k->f0); say(".."); say_dec(k->f1); say(" : "); say(k->why < 10 ? wy[k->why] : "?"); say("\n"); } }
+    { static const char *kn[6] = {"?", "WRITTEN buffer at the image, dispatch writes 2+ buffers", "WRITTEN buffer starts before the image and reaches into it", "WRITTEN buffer starts inside the image", "READ-ONLY buffer at the image (kernel reads drawn data as bytes)", "READ-ONLY buffer overlaps the image"};   /* n325 census (diagnostic) */
+      say("      n325 BUFFER/IMAGE CENSUS: dispatch storage buffers checked "); say_dec((i64)g_n325_c[0]); say(" against memory C5 renders / stores to | written: at the image with 2+ written buffers "); say_dec((i64)g_n325_c[1]); say(", reaching into an image "); say_dec((i64)g_n325_c[2]); say(", starting inside an image "); say_dec((i64)g_n325_c[3]);
+      say(" | read-only: at the image "); say_dec((i64)g_n325_c[4]); say(", overlapping "); say_dec((i64)g_n325_c[5]); say(" | not tabled "); say_dec((i64)g_n325_c[7]); say("\n");
+      u32 ns = g_n325_ns < 48 ? g_n325_ns : 48; for (u32 i = 0; i < ns; i++) { const N325S *e = &g_n325_s[i]; u32 id = 0, fmt = 0, w = 0, h = 0; int st = 0; int rt = ngf_res_rt_image(e->base, &id, &fmt, &w, &h, &st) && id;
+          say("        n325 image memory "); say_hex(e->base); if (rt) { say(" ("); say_dec(w); say("x"); say_dec(h); say(" fmt "); say_dec(fmt); say(")"); } else say(" (alias / no registry image now)");
+          say(" kernel "); say_hex(e->cs); say(" buffer "); say_hex(e->lo); say(" + "); say_dec((i64)e->n); say(" x "); say_dec(e->cnt); say(" flips "); say_dec(e->f0); say(".."); say_dec(e->f1); say(" : "); say(e->kind < 6 ? kn[e->kind] : "?"); say("\n"); } }
+    { u32 nd = g_n320_dman < 384 ? g_n320_dman : 384; char t[20];   /* n320 DMAHIST (diagnostic build only) */
+      say("      n320 DMAHIST: the game's dmaData calls - memory destinations "); say_dec((i64)g_n320_dmac[0]); say(" (fills with immediate data "); say_dec((i64)g_n320_dmac[4]); say(" = "); say_dec((i64)g_n320_dmac[6]); say(" bytes; copies "); say_dec((i64)g_n320_dmac[5]); say(" = "); say_dec((i64)g_n320_dmac[7]);
+      say(" bytes), GDS destinations "); say_dec((i64)g_n320_dmac[1]); say(", other destinations "); say_dec((i64)g_n320_dmac[2]); say("; distinct (destination, bytes, source kind) "); say_dec((i64)nd); say(", not tabled "); say_dec((i64)g_n320_dmac[3]); say("\n");
+      for (u32 i = 0; i < nd; i++) { const N320Dma *d = &g_n320_dma[i]; u32 id = 0, fmt = 0, w = 0, h = 0; int st = -1; int rt = ngf_res_rt_image(d->dst, &id, &fmt, &w, &h, &st);
+          say("        n320 dma dst 0x"); nsh_hex16(t, d->dst); say(t + 4); say(" bytes "); say_dec((i64)d->bytes); say(" dsel "); say_dec((i64)d->dsel); say(" ssel "); say_dec((i64)d->ssel); say((d->ssel & 3) == 2 ? " FILL value 0x" : " COPY from 0x"); nsh_hex16(t, d->src); say(t + 4);
+          say(" calls "); say_dec((i64)d->n); say(" flips "); say_dec((i64)d->f0); say(".."); say_dec((i64)d->f1);
+          if (rt) { say(" | render-target image "); say_dec((i64)id); say(" "); say_dec((i64)w); say("x"); say_dec((i64)h); say(" fmt "); say_dec((i64)fmt); say(" st "); say_dec((i64)st); }
+          if (n319_tgt_has(d->dst)) say(" | has been a colour-target address"); if (c5_lw_has(d->dst)) say(" | has a last writer"); if (c5_dw_has(d->dst)) say(" | depth base");
+          say("\n"); }
+      u32 nr = g_n320_rtn < 192 ? g_n320_rtn : 192; say("      n320 RTINFO: setRenderTarget calls "); say_dec((i64)g_n320_rtc[0]); say(", with FAST_CLEAR "); say_dec((i64)g_n320_rtc[1]); say(", with BLEND_BYPASS "); say_dec((i64)g_n320_rtc[2]); say("; descriptors tabled "); say_dec((i64)nr); say(", not tabled "); say_dec((i64)g_n320_rtc[3]); say("\n");
+      for (u32 i = 0; i < nr; i++) { const N320Rt *r = &g_n320_rt[i]; say("        n320 rt base 0x"); nsh_hex16(t, (u64)r->w[0] << 8); say(t + 4); say(" calls "); say_dec((i64)r->n); say(" flips "); say_dec((i64)r->f0); say(".."); say_dec((i64)r->f1);
+          say(" fast_clear "); say_dec((r->w[4] >> 13) & 1); say(" compression "); say_dec((r->w[4] >> 14) & 1); say(" blend_clamp "); say_dec((r->w[4] >> 15) & 1); say(" blend_bypass "); say_dec((r->w[4] >> 16) & 1); say(" cmask 0x"); nsh_hex16(t, (u64)r->w[7] << 8); say(t + 4);
+          say(" w"); for (u32 k = 0; k < 13; k++) { nsh_hex16(t, r->w[k]); say(" "); say(t + 8); } say("\n"); } }
     if (g_ngf_c5_dmaprobe) { u32 nd = g_ngf_ndmap < 64 ? g_ngf_ndmap : 64; say("      memory copy / fill calls in the C5 window (--ngf-c5-dmaprobe, log only): "); say_dec((i64)g_ngf_ndma_all); say("\n");
         for (u32 i = 0; i < nd; i++) { const NgfDmaP *d = &g_ngf_dmap[i]; char t[20]; say("        dma "); say_dec((i64)i); say(" draws "); say_dec((i64)d->draws); nsh_hex16(t, d->cb); say(" cb 0x"); say(t);
             for (u32 j = 0; j < 5; j++) { nsh_hex16(t, d->a[j]); say(j == 0 ? " esi 0x" : j == 1 ? " rdx 0x" : j == 2 ? " ecx 0x" : j == 3 ? " r8 0x" : " r9 0x"); say(t); } say("\n"); } }
@@ -4370,6 +5020,38 @@ static void c5_say_reasons(void) {
 }
 
 static void c5_emit_rec(u32 op, const void *p, u32 n) { nr_emit(op, p, n, 0, 0); }
+int udr_sparse_ok(const UdrCtx *c); udr_u64 udr_sparse_bytes(const UdrCtx *c);
+static u32 g_nm_refsim;   /* n641 test: --ngf-c5-probe-from 1000000 + MAX*1000+INIT = optional growth is refused */
+static void c5_ring_create(void) {   /* n615: the C5 ring. Store switches with sparse support: kept region 256 MB at first, grown on demand; --ngf-c5-probe-from
+                                       MAX*1000+INIT (MB) sets both for tests; 64..767 keeps the fixed test cap (flush and reuse only, all memory bound) */
+    u64 knob = g_w50_probe_from, size = C5_PERMR + g_c5_circ0; if (knob >= 1000000) { knob -= 1000000; g_nm_refsim = 1; } u32 us = UDR_BUF_STORAGE | UDR_BUF_UNIFORM | UDR_BUF_INDEX | UDR_BUF_TRANSFER | (g_n295_lv && g_n295_ringsys ? UDR_BUF_SYSPREF : 0);
+    g_nm_kcom = 0; g_nm_growoff = 0;
+    if ((g_ngf_c5_probeps == 0x8e7 || g_ngf_c5_probeps == 0x8ec) && (!knob || knob >= 1000) && udr_sparse_ok(g_nr_vk)) {
+        u64 mx = knob ? (knob / 1000) << 20 : (u64)C5_PERMR, in = knob ? (knob % 1000) << 20 : 256ull << 20;
+        if (mx > C5_PERMR || !mx) mx = C5_PERMR; if (in < (64ull << 20)) in = 64ull << 20; if (in > mx) in = mx;
+        UdrBufferCreate bc = {g_c5_ring, us | 32, size}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &bc, sizeof bc);
+        UdrBufferCreate g0 = {g_c5_ring, 64, in}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &g0, sizeof g0);
+        UdrBufferCreate g1 = {g_c5_ring, 64 | (u32)(C5_PERMR >> 20) << 16, g_c5_circ0}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &g1, sizeof g1);
+        g_nm_kcom = in; g_nm_kmax = mx; g_nm_kexp = in + g_c5_circ0;
+        say("  n615 GROWTH: kept region starts at "); say_dec((i64)(in >> 20)); say(" MB, may grow to "); say_dec((i64)(mx >> 20)); say(" MB within the VRAM budget\n");
+    } else { UdrBufferCreate bc = {g_c5_ring, us, size}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &bc, sizeof bc); }
+}
+static void nm_ring_check(void) {   /* n615: after a GPU wait the creation records have executed - the first commit must be there */
+    if (g_nm_kcom && udr_sparse_bytes(g_nr_vk) < g_nm_kexp) { say("  n615 FATAL: no video memory for the initial ring. Nothing is discarded: the run ends here.\n"); plat_exit(79); } }
+static int nm_grow_i(int need) {   /* n615: submit thread, no lock held. 1 = the kept region has 64 MB more */
+    if (!g_nm_kcom || g_nm_kcom >= g_nm_kmax || (!need && (g_nm_growoff || g_nm_refsim))) return 0;
+    u64 add = g_nm_kmax - g_nm_kcom < (64ull << 20) ? g_nm_kmax - g_nm_kcom : 64ull << 20;
+    udr_u64 use = 0, bud = 0;
+    if (!need && udr_vram_usage(g_nr_vk, &use, &bud) && use + add + (256ull << 20) > bud) { static u32 nl; if (nl++ < 4) { say("  n615 GROWTH: not within the VRAM budget (used "); say_dec((i64)(use >> 20)); say(" of "); say_dec((i64)(bud >> 20)); say(" MB): flush and reuse instead\n"); } return 0; }
+    UdrBufferCreate g = {g_c5_ring, 64 | (u32)(g_nm_kcom >> 20) << 16, add}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &g, sizeof g); c5_emit_rec(UDR_OP_FLUSH, 0, 0);
+    u64 t0 = plat_ticks(), lim = plat_ticks_per_sec() * 5;
+    while (udr_sparse_bytes(g_nr_vk) < g_nm_kexp + add) { if (plat_ticks() - t0 > lim) { g_nm_growoff = 1; say("  n615 GROWTH: the device refused more memory - flush and reuse from here on\n"); return 0; } plat_sleep_ms(1); }
+    g_nm_kcom += add; g_nm_kexp += add; g_nm_kgrown++;
+    say("  n615 GROWTH flip "); say_dec((i64)g_c5_fl); say(": kept region now "); say_dec((i64)(g_nm_kcom >> 20)); say(" MB, after "); say_dec((i64)((plat_ticks() - t0) * 1000 / plat_ticks_per_sec())); say(need ? " ms (REQUIRED by one record, budget not applied)\n" : " ms\n");
+    return 1;
+}
+static int nm_grow(void) { return nm_grow_i(0); }
+static int nm_grow_need(void) { return nm_grow_i(1); }   /* n641 */
 static u32 g_c5_prb, g_c5_prb_id[C5_PRB_N], g_c5_prb_n[C5_PRB_N];
 static u32 g_c5_xlwe[C5_XLW_N];   /* P1c-R R18: epoch of each execution-side last-writer entry (flip thread only) */
 static void c5_xlw_set_p1(u64 base, u32 id) {   /* full: the least recently set entry is replaced */
@@ -4399,13 +5081,25 @@ static void w50_rtfwd(const NgfX *X) {
         c5_xlw_set(base, rid); g_w50_rf[0]++; }
 }
 static int c5_is_alias(u32 id) { int r = 0; c5_lock(); for (u32 i = 0; i < g_c5_nca; i++) if (g_c5_ca[i].id == id) { r = 1; break; } c5_unlock(); return r; }
+static int n319_alias_info(u32 id, u64 base, u32 *w, u32 *h, u32 *fmt) { int r = 0; c5_lock(); for (u32 i = 0; i < g_c5_nca; i++) if (g_c5_ca[i].id == id) { r = 1; if (g_c5_ca[i].base == base && !g_c5_ca[i].d) { r = 2; *w = g_c5_ca[i].w; *h = g_c5_ca[i].h; *fmt = g_c5_ca[i].fmt; } break; } c5_unlock(); return r; }   /* 0 not an alias, 1 an alias (other base / a volume), 2 a 2D alias of this base */
+static int n326_alias_dim(u32 id, u32 *w, u32 *h, u64 *base) { int r = 0; c5_lock(); for (u32 i = 0; i < g_c5_nca; i++) if (g_c5_ca[i].id == id) { r = 1; *w = g_c5_ca[i].w; *h = g_c5_ca[i].h; *base = g_c5_ca[i].base; break; } c5_unlock(); return r; }   /* n326 UIORD (diagnostic): size and address of an alias image */
+/* REGRESSION GUARD HD: Hannah see-through hair. Cause: depth forward of the hair merge refused by a missing type check. Fixed: n420 (0x87b). Check beth_cut before changing this (guards.py). */
 static void c5_lwx_apply(const NgfX *X) {   /* before a record executes: its sampled reads follow the last writer of their base in submission order */
     for (u32 j = 0; j < X->nb; j++) { u32 ix = g_c5_balt[X->b0 + j]; if (!ix) continue; const C5Alt *t = &g_c5_alt[ix - 1]; u32 lw = c5_xlw_get(t->base); if (!lw) continue;
         UdrBinding *b = &g_c5_b[X->b0 + j];
-        if (lw == t->ali) { if (b->id != t->ali) { b->id = t->ali; b->view_format = t->vf; b->base_mip = 0; b->mip_count = 1; b->base_layer = 0; b->layer_count = 1; c5_cnt(C5R_LWXA, 1); } }
-        else if (!c5_is_alias(lw)) { if (b->id != t->reg.id) { u32 bd = b->binding, ty = b->type; UdrId sm = b->sampler; *b = t->reg; b->binding = bd; b->type = ty; if (sm) b->sampler = sm; c5_cnt(C5R_LWXR, 1); } } } }
+        if (t->ali && lw == t->ali) { if (b->id != t->ali) { b->id = t->ali; b->view_format = t->vf; b->base_mip = 0; b->mip_count = 1; b->base_layer = 0; b->layer_count = 1; c5_cnt(C5R_LWXA, 1); } continue; }
+        u32 aw = 0, ah = 0, af = 0; int al = n319_alias_info(lw, t->base, &aw, &ah, &af);
+        if (!al && (g_ngf_c5_probeps == 0x87b || N468_ON()) && b->type == UDR_BIND_STORAGE_IMAGE) { g_n461_st++; continue; }   /* n461 GROUND / RECON hair_oit.md (switch 0x87b; n468 combined): a STORAGE binding stays on its alias when the last writer is not an alias (the base's depth twin) - the DepthMerge output must reach the depth twin through the alias forward */
+        if (!al) { if (t->ali && b->id != t->reg.id) { u32 bd = b->binding, ty = b->type; UdrId sm = b->sampler; *b = t->reg; b->binding = bd; b->type = ty; if (sm) b->sampler = sm; c5_cnt(C5R_LWXR, 1); } continue; }
+        if (al == 2 && aw >= t->tw && ah >= t->th && aw - t->tw < 64 && ah - t->th < 64 && (!t->ex || (aw == t->tw && ah == t->th)) && c5_fmt_view_ok(af, t->tf)) {   /* n319: ANOTHER alias wrote this address last and fits the read */
+            if (b->id != lw) { u32 was = b->id; b->id = lw; b->view_format = af == t->tf ? 0 : t->tf; b->base_mip = 0; b->mip_count = 1; b->base_layer = 0; b->layer_count = 1;
+                u64 q_ = __atomic_add_fetch(&g_n319_c[0], 1, __ATOMIC_RELAXED); if (q_ <= 40) { say("  n319 LAST-WRITER: read of "); say_hex(t->base); say(" "); say_dec(t->tw); say("x"); say_dec(t->th); say(" now binds alias "); say_dec(lw); say(" ("); say_dec(aw); say("x"); say_dec(ah); say(", written last) instead of image "); say_dec(was); say(" (record-time alias "); say_dec(t->ali); { u32 rw_ = 0, rh_ = 0, rf_ = 0; if (t->ali && n319_alias_info(t->ali, t->base, &rw_, &rh_, &rf_) == 2) { say(" = "); say_dec(rw_); say("x"); say_dec(rh_); say(" fmt "); say_dec(rf_); say("; written-last fmt "); say_dec(af); } } say("), flip "); say_dec((i64)X->ep); say("\n"); } } }
+        else { u64 q_ = __atomic_add_fetch(&g_n319_c[1], 1, __ATOMIC_RELAXED); if (q_ <= 20) { say("  n319 LAST-WRITER: the alias written last at "); say_hex(t->base); say(" does not fit the read ("); say_dec(aw); say("x"); say_dec(ah); say(" fmt "); say_dec(af); say(" kind "); say_dec(al); say(" vs read "); say_dec(t->tw); say("x"); say_dec(t->th); say(" fmt "); say_dec(t->tf); say(") - binding unchanged, flip "); say_dec((i64)X->ep); say("\n"); } } } }
 static void c5_lwx_note(const NgfX *X) {   /* after it executed: what it wrote */
-    if (X->kind <= 2) { for (u32 i = 0; i < X->ncol && i < 4; i++) if (X->col[i] && X->dg) c5_xlw_set(g_c5_dg[X->dg - 1].rt[i], X->col[i]);
+    /* REGRESSION GUARD D17 (n432, agent GROUND): EVERY colour target a draw wrote is the last writer of its memory. With targets 0-3 only, the character
+       mask (G-buffer target 5, 0x22da70000) was never noted: the lights sampled the storage alias the previous frame's dispatch wrote (dark outline on moving
+       characters). 0x882 = old behaviour (control). */
+    if (X->kind <= 2) { for (u32 i = 0; i < X->ncol && i < (g_ngf_c5_probeps == 0x882 ? 4u : 8u); i++) if (X->col[i] && X->dg) { if (i >= 4) g_n432_n++; c5_xlw_set(g_c5_dg[X->dg - 1].rt[i], X->col[i]); }
         if (g_w50_twfx && X->dep && !X->nzw) { u64 b = c5_tw_base(X->dep); if (b && c5_xlw_get(b) != X->dep) { c5_xlw_set(b, X->dep); g_w50_twfx_n[2]++; } } }   /* w50 TWFX: a depth write into the twin = the surface's last writer */
     else if (X->kind == 4) { for (u32 j = 0; j < X->nb; j++) if (g_c5_bbase[X->b0 + j] && g_c5_b[X->b0 + j].type == UDR_BIND_STORAGE_IMAGE) c5_xlw_set(g_c5_bbase[X->b0 + j], (u32)g_c5_b[X->b0 + j].id); } }
 /* w50 FLDRAW (--ngf-diag-fldraw PSHEX A B, dev, OFF; measurement only, reads game memory): when a record with pixel shader PSHEX
@@ -4472,6 +5166,21 @@ static void w50_fld(const NgfX *X) {
         say("\n"); }
     g_w50_fli_n = 0; for (u32 j = 0; j < X->nb && g_w50_fli_n < 8; j++) { const UdrBinding *bd = &g_c5_b[X->b0 + j];
         if (bd->id && (bd->type == UDR_BIND_SAMPLED_IMAGE || bd->type == UDR_BIND_COMBINED)) { g_w50_fli_id[g_w50_fli_n] = bd->id; g_w50_fli_bd[g_w50_fli_n] = bd->binding; g_w50_fli_mip[g_w50_fli_n] = bd->base_mip; g_w50_fli_n++; } } }
+static void n435_draw(const NgfX *X, u32 k) {   /* n435 PDRAW (dev, measurement only) */
+    static u32 s_lines, s_files; char t[20]; if (s_lines >= 3000) return; s_lines++;
+    say("  n435 DRAW flip "); say_dec((i64)g_c5_fl); say(" k "); say_dec(k); nsh_hex16(t, X->vs); say(" vs "); say(t + 6); nsh_hex16(t, X->ps); say(" ps "); say(t + 6); say(" count "); say_dec(X->count); say(" inst "); say_dec(X->ninst); say(" vo "); say_dec(X->w12vo); say(" nmd "); say_dec(X->nmd);
+    for (u32 j = 0; j < X->nb; j++) { u32 i = X->b0 + j; const UdrBinding *bd = &g_c5_b[i];
+        if (bd->type == UDR_BIND_SAMPLED_IMAGE || bd->type == UDR_BIND_COMBINED) { say(" img b"); say_dec(bd->binding); say("="); say_dec(bd->id); say("/m"); say_dec(bd->base_mip); { u64 sf = 0, ga = 0, tb = 0; u32 v[8]; if (ngf_res_img_info(bd->id, &sf, &ga, &tb, v) && ga) { nsh_hex16(t, ga); say("@"); say(t + 6); } } continue; }
+        if (bd->type != UDR_BIND_UNIFORM_BUFFER && bd->type != UDR_BIND_STORAGE_BUFFER) continue;
+        u64 a = g_nm_ba && g_nm_ba[i] ? g_nm_ba[i] : g_c5_bsrc ? g_c5_bsrc[i] : 0, n = g_nm_ba && g_nm_ba[i] ? (g_nm_bl[i] & 0x7FFFFFFFu) : g_c5_bsrn ? g_c5_bsrn[i] : 0;
+        say(" | b"); say_dec(bd->binding); nsh_hex16(t, a); say(" a "); say(t + 4); say(" n "); say_dec((i64)n);
+        if (!a || !n || n > 65536 || !mem_ok(a, n)) { say(" (not read)"); continue; }
+        const u32 *w = (const u32 *)a; u32 nf = 0; float mx = 0; u64 h = 0xcbf29ce484222325ull;
+        for (u32 q = 0; q < (u32)(n / 4); q++) { u32 v = w[q]; h ^= v; h *= 0x100000001b3ull; u32 e = (v >> 23) & 255; if (e == 255) { nf++; continue; } union { u32 u; float f; } c; c.u = v & 0x7FFFFFFFu; if (e >= 100 && e < 190 && c.f > mx) mx = c.f; }
+        nsh_hex16(t, h); say(" h "); say(t + 8); say(" nf "); say_dec(nf); say(" max "); say_dec((i64)mx);
+        (void)s_files;   /* n436: no input files (record-thread timing) */ }
+    if (X->ibase && X->ibytes && X->ibytes <= 65536 && mem_ok(X->ibase, X->ibytes)) { u32 mxi = 0; for (u32 q = 0; q < X->count && (u64)(q + 1) * (X->idx32 ? 4 : 2) <= X->ibytes; q++) { u32 v = X->idx32 ? ((const u32 *)X->ibase)[q] : ((const u16 *)X->ibase)[q]; if (v > mxi) mxi = v; } nsh_hex16(t, X->ibase); say(" | ib "); say(t + 4); say(" bytes "); say_dec(X->ibytes); say(" maxindex "); say_dec(mxi); }
+    say("\n"); }
 static void w50_split(u32 why, const NgfX *X, const UdrBeginPass *cur, u32 npd) {   /* w50 SPLIT (dev, with --ngf-diag-passluma): why a pass of >= 20 draws ends: 1 twin-lazy copy-back, 2 counter fill, 3 compute, 4 other targets */
     if (!g_w50_plum_b || g_c5_fl < g_w50_plum_a || g_c5_fl >= g_w50_plum_b) return; char t[20];
     say("  w50 SPLIT flip "); say_dec((i64)g_c5_fl); say(" after "); say_dec(npd); say(" draws why "); say_dec(why); say(" next kind "); say_dec(X->kind);
@@ -4503,6 +5212,9 @@ static void c5_pass_rb(const UdrBeginPass *p, u32 ndraw) {
                 if (!im || (c && c < UDR_MAX_TARGETS && !(g_w50_xc2_m & 1))) continue;
                 u32 q = g_w50_xc2_k % W50_XC2_N; if (__atomic_load_n(&g_w50_xc2_bz[q], __ATOMIC_ACQUIRE)) { g_w50_xc2_busy++; continue; } g_w50_xc2_k++; g_w50_xc2_fl[q] = (u32)f; g_w50_xc2_ps[q] = g_w50_xc2_pi; g_w50_xc2_nd[q] = ndraw; g_w50_xc2_id[q] = im; g_w50_xc2_sl[q] = (u8)(c < UDR_MAX_TARGETS ? c : 8); g_w50_xc2_lp[q] = g_w50_plum_lps;
                 __atomic_store_n(&g_w50_xc2_bz[q], 1, __ATOMIC_RELEASE); UdrReadback r = {im, c < UDR_MAX_TARGETS ? p->color[c].mip : p->depth.mip, c < UDR_MAX_TARGETS ? p->color[c].layer : p->depth.layer, W50_XC2_TAG + q}; c5_emit_rec(UDR_OP_READBACK, &r, sizeof r); } } }
+    if (w50_434()) { if (g_c5_fl != g_n434_fl) { g_n434_fl = g_c5_fl; n434_check(); }   /* n434 FRING (dev) */
+        if (p->ncolor && p->color[0].image) { u32 q = g_n434_k++ & 2047; g_n434_m[q].fl = (u32)g_c5_fl; g_n434_m[q].nd = ndraw; g_n434_m[q].id = p->color[0].image; g_n434_m[q].ps = g_w50_plum_lps; g_n434_m[q].vs = g_w50_plum_lvs;
+            UdrReadback r = {p->color[0].image, p->color[0].mip, p->color[0].layer, 0x4E500000u + q}; c5_emit_rec(UDR_OP_READBACK, &r, sizeof r); } }
     if (g_w50_plum_b) {   /* w50 PLUM HOOK (dev, OFF) */
         u64 f = g_c5_fl; if (f >= g_w50_plum_a && f < g_w50_plum_b) { if (f != g_w50_plum_pf) { g_w50_plum_pf = f; g_w50_plum_pi = 0; } g_w50_plum_pi++;
             if (p->ncolor && p->color[0].image) { u32 q = g_w50_plum_k++ % W50_PLUM_N; g_w50_plum_fl[q] = (u32)f; g_w50_plum_ps[q] = g_w50_plum_pi; g_w50_plum_nd[q] = ndraw; g_w50_plum_id[q] = p->color[0].image; g_w50_plum_dp[q] = p->depth.image; g_w50_plum_dl[q] = (u32)p->depth.load; g_w50_plum_ps_[q] = g_w50_plum_lps; g_w50_plum_vs_[q] = g_w50_plum_lvs;
@@ -4577,6 +5289,7 @@ static u32 c5_solo_pick(u32 n) {
 }
 static void c5_sayx(u64 v) { char t[20]; nsh_hex16(t, v); say("0x"); say(t); }
 static void c5_sayf(float f) { i64 m = (i64)(f * 1000.0f); if (m < 0) { say("-"); m = -m; } say_dec(m / 1000); say("."); char t[8]; i64 r = m % 1000; t[0] = (char)('0' + r / 100); t[1] = (char)('0' + r / 10 % 10); t[2] = (char)('0' + r % 10); t[3] = 0; say(t); }
+/* REGRESSION GUARD UI2: menu background drops for a frame. Cause: pipeline published before its create info. Fixed: n220. Check menu_sam before changing this (guards.py). */
 static void c5_solo_dump(u32 si, u32 k, const NgfX *X, u32 pid) {
     say("  NGF C5 SOLO "); say_dec((i64)si); say(": order "); say_dec((i64)k + 1); say(" kind "); say_dec((i64)X->kind); say(" count "); say_dec((i64)X->count); say(" inst "); say_dec((i64)X->ninst);
     say(" idx32 "); say_dec((i64)X->idx32); say(" vs "); c5_sayx(X->vs); say(" ps "); c5_sayx(X->ps); say(" nsh pipe "); say_dec((i64)X->pipe); say(" ngf pipe "); c5_sayx(pid); say("\n");
@@ -4819,8 +5532,11 @@ static void w50_lc_exec(u32 k0, u32 n) {
         bw.pad = nm_gsh_up(bw.offset, (const u8 *)g_w50_lcu[q].src, 4096, 4096);
         nr_emit(UDR_OP_BUFFER_WRITE, &bw, sizeof bw, (const void *)g_w50_lcu[q].src, 4096); g_w50_lkn[7] += 4096; }
 }
+/* REGRESSION GUARD HD: Hannah see-through hair. Cause: depth forward of the hair merge refused by a missing type check. Fixed: n420 (0x87b). Check beth_cut before changing this (guards.py). */
+/* REGRESSION GUARD UI2: menu background drops for a frame. Cause: pipeline published before its create info. Fixed: n220. Check menu_sam before changing this (guards.py). */
 static void c5_execute_b(u64 disp) {
     c5_lock(); u32 n = g_c5_nord; c5_unlock();
+    if (g_nm_splim && n > g_nm_splim) n = g_nm_splim;   /* n614: a split segment */
     int part = (int)g_w50_px_part;
     if (g_w50_px.act && g_w50_px.k > n) { g_w50_px.act = 0; g_w50_pxn[3]++; }   /* (the order list was reset: nothing carried over). n216: no epoch test - the flip steps g_c5_ep before its execution and a non-flip submit's execution does not; every FULL execution ends the carried state (act = 0 at its frame end), a window reset clears it (ngf_s3.c) */
     u32 k0 = g_w50_px.act ? g_w50_px.k : 0;
@@ -4872,12 +5588,35 @@ static void c5_execute_b(u64 disp) {
         if (g_n269_ce >= 2) { u64 o_ = __atomic_load_n(&g_n273_minep, __ATOMIC_RELAXED); while ((u64)X->ep < o_ && !__atomic_compare_exchange_n(&g_n273_minep, &o_, (u64)X->ep, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {} }   /* n273 L2SAFE: oldest epoch executed since the last ring advance */   /* w60_127: its ring copies were recycled */
         if (g_c5_balt && (X->kind <= 2 || X->kind == 4)) c5_lwx_apply(X);   /* w60_168 */
         if (w50tr) w50_tr_rec(X, k);   /* w50 TRACE (dev) */
-        if (g_ngf_c5_probeps && X->ps == g_ngf_c5_probeps && X->kind <= 2) { static u32 s_pd; if (s_pd++ < 30) { char t[20];   /* w50 PSPROBE-DRAW (dev): the probed PS's draws at execution */
+        if (g_n324_nw) { u32 nw_ = g_n324_nw; if (nw_ > 8) nw_ = 8; for (u32 q_ = 0; q_ < nw_; q_++) { N324W *wt = &g_n324_w[q_]; int wi_ = (X->ep == wt->f0 + 3 || X->ep == wt->f0 + 4) ? 0 : X->ep <= wt->f0 + 4 ? -1 : X->ep == 3000 ? 1 : X->ep == 6000 ? 2 : X->ep == 8700 ? 3 : -1; if (wi_ < 0 || wt->wn[wi_] >= (wi_ ? 60u : 70u)) continue; int hit = 0;   /* n324 ORDER; n325: three more one-flip windows */
+                if (X->kind == 4) { for (u32 j_ = 0; j_ < X->nb && !hit; j_++) { u32 i_ = X->b0 + j_; const UdrBinding *b_ = &g_c5_b[i_]; if (b_->type == UDR_BIND_STORAGE_BUFFER || b_->type == UDR_BIND_UNIFORM_BUFFER) { u64 a_ = g_nm_ba && g_nm_ba[i_] ? g_nm_ba[i_] : g_c5_bsrc[i_]; if (a_ == wt->base || (wt->lo && a_ == wt->lo)) hit = 1; } else if ((b_->type == UDR_BIND_SAMPLED_IMAGE || b_->type == UDR_BIND_COMBINED || b_->type == UDR_BIND_STORAGE_IMAGE) && b_->id == wt->img) hit = 2; } }
+                else if (X->kind <= 2) { for (u32 c_ = 0; c_ < X->ncol && c_ < 8; c_++) if (X->col[c_] == wt->img) hit = 3; for (u32 j_ = 0; j_ < X->nb && !hit; j_++) { const UdrBinding *b_ = &g_c5_b[X->b0 + j_]; if ((b_->type == UDR_BIND_SAMPLED_IMAGE || b_->type == UDR_BIND_COMBINED) && b_->id == wt->img) hit = 4; } }
+                if (hit) { wt->n++; wt->wn[wi_]++; say("  n324 ORDER memory "); say_hex(wt->base); say(" flip "); say_dec((i64)X->ep); say(" #"); say_dec(k); say(hit == 1 ? " DISPATCH binds this memory as a buffer, code " : hit == 2 ? " DISPATCH binds the image, code " : hit == 3 ? " DRAW into the image, ps " : " DRAW samples the image, ps "); say_hex(X->kind == 4 ? X->n324_cs : X->ps);
+                    if (hit == 3) { say(" kind "); say_dec(X->kind); say(" count "); say_dec(X->count); } say("\n"); } } }
+        if (X->kind <= 2 && X->ps == 0x100000b100ull) { u64 f_ = g_n321_f0; static u32 s_uo; if (f_ && X->ep >= f_ + 6 && X->ep < f_ + 60 && s_uo < 700) { s_uo++; u32 rd_ = 0;   /* n325 UIORD (diagnostic): the interface's copy draws (scratch target -> layer / card) of the 54 flips after a choice appears, with the chunk they were submitted in */
+                for (u32 j_ = 0; j_ < X->nb && !rd_; j_++) { const UdrBinding *b_ = &g_c5_b[X->b0 + j_]; if (b_->type == UDR_BIND_SAMPLED_IMAGE || b_->type == UDR_BIND_COMBINED) rd_ = b_->id; }
+                say("  n325 UIORD flip "); say_dec((i64)X->ep); say(" #"); say_dec(k); say(" copy into image "); say_dec(X->ncol ? X->col[0] : 0); say(" pass "); say_dec(X->pw); say("x"); say_dec(X->ph); say(" reads image "); say_dec(rd_); { u32 aw_ = 0, ah_ = 0; u64 ab_ = 0; if (rd_ && n326_alias_dim(rd_, &aw_, &ah_, &ab_)) { say(" ("); say_dec(aw_); say("x"); say_dec(ah_); say(" at "); say_hex(ab_); say(")"); } }
+                say(" chunk "); say_hex(X->n325_ck); say(" submit "); say_dec(X->n325_sk >> 8); say("."); say_dec(X->n325_sk & 255); say(" list# "); say_dec(X->n325_li); say("\n"); } }
+        int n317ui = X->kind <= 2 && ((X->ps >> 36) == 1 || (X->pw == 512 && X->ph == 512)) && n321_win(X->ep, 4);   /* n318d UILOG, n321: the window follows the first card draw */
+        if (X->kind >= 3 && n321_win(X->ep, 2)) { static u32 s_cs; if (s_cs++ < 600) { say("  n320 REC flip "); say_dec((i64)X->ep); say(" #"); say_dec(k); say(" kind "); say_dec(X->kind); say(" count "); say_dec(X->count); say(" dep "); say_dec(X->dep); say(" pass "); say_dec(X->pw); say("x"); say_dec(X->ph);   /* n320 UILOG2: the non-draw records of the two flips (depth / stencil clears, dispatches with the memory their storage images name, fills, sync points) */
+                if (X->kind == 4 && g_c5_bbase) for (u32 j_ = 0; j_ < X->nb; j_++) { const UdrBinding *b_ = &g_c5_b[X->b0 + j_]; if (b_->type != UDR_BIND_STORAGE_IMAGE || !g_c5_bbase[X->b0 + j_]) continue; say(" | simg "); say_dec(b_->id); say(" at "); say_hex(g_c5_bbase[X->b0 + j_]); }
+                say("\n"); } }
+        if (!n317ui && X->kind <= 2 && n321_win(X->ep, 4)) { for (u32 j_ = 0; j_ < X->nb && !n317ui; j_++) { const UdrBinding *b_ = &g_c5_b[X->b0 + j_]; if (b_->type != UDR_BIND_SAMPLED_IMAGE && b_->type != UDR_BIND_COMBINED) continue;   /* n320 UILOG2: the scene draw that shows a dialogue card (samples 0x237600000 / 0x237800000) */
+                u64 sf_ = 0, mm_ = 0, tb_ = 0; u32 v_[8]; h_memset(v_, 0, sizeof v_); if (ngf_res_img_info(b_->id, &sf_, &mm_, &tb_, v_) && (mm_ == 0x237600000ull || mm_ == 0x237800000ull || n321_is_card(mm_))) n317ui = 2; } }   /* n318d UILOG (diagnostic build only): every Scaleform (UI) draw of flips 8600-8603 with its blend / stencil / mask state */
+        if ((g_ngf_c5_probeps && X->ps == g_ngf_c5_probeps && X->kind <= 2) || n317ui) { static u32 s_pd; if (s_pd++ < (n317ui ? 1200u : 30u)) { char t[20];   /* w50 PSPROBE-DRAW (dev): the probed PS's draws at execution */
+            if (n317ui) { say("  n317 UI flip "); say_dec((i64)X->ep); say(" ps 0x"); nsh_hex16(t, X->ps); say(t + 6); say(" stref "); say_dec(X->dyn.st_ref); say(" stop "); say_dec(X->dyn.st_opval);
+                if (X->ncol) { u64 sf_ = 0, mm_ = 0, tb_ = 0; u32 v_[8]; h_memset(v_, 0, sizeof v_); int in_ = ngf_res_img_info(X->col[0], &sf_, &mm_, &tb_, v_); say(" RT0 id "); say_dec(X->col[0]); if (in_) { say(" mem "); say_hex(mm_); say(" fam "); say_dec(v_[0]); say(" "); say_dec(v_[4]); say("x"); say_dec(v_[5]); say(" fmt "); say_dec(v_[6]); } else say(" (not a registry image)"); }
+                for (u32 j_ = 0; j_ < X->nb; j_++) { const UdrBinding *b_ = &g_c5_b[X->b0 + j_]; if (b_->type != UDR_BIND_SAMPLED_IMAGE && b_->type != UDR_BIND_COMBINED) continue; u64 sf_ = 0, mm_ = 0, tb_ = 0; u32 v_[8]; h_memset(v_, 0, sizeof v_); int in_ = ngf_res_img_info(b_->id, &sf_, &mm_, &tb_, v_);
+                    say(" | tex"); say_dec(j_); say(" id "); say_dec(b_->id); if (in_) { say(" mem "); say_hex(mm_); say(" fam "); say_dec(v_[0]); say(" "); say_dec(v_[4]); say("x"); say_dec(v_[5]); say(" fmt "); say_dec(v_[6]); say(" lv "); say_dec(v_[1]); say("+"); say_dec(v_[2]); } else say(" (not a registry image)"); }
+                for (u32 j_ = 0; j_ < X->nb; j_++) { u32 i_ = X->b0 + j_; const UdrBinding *b_ = &g_c5_b[i_]; if (b_->type != UDR_BIND_UNIFORM_BUFFER && b_->type != UDR_BIND_STORAGE_BUFFER) continue;   /* n320 UILOG2: the buffer bindings' game bytes (shader constants, vertex data): first 40 words */
+                    u64 a_ = g_nm_ba && g_nm_ba[i_] ? g_nm_ba[i_] : g_c5_bsrc[i_], n_ = g_nm_ba && g_nm_ba[i_] ? (g_nm_bl[i_] & 0x7FFFFFFFu) : g_c5_bsrn[i_]; if (!a_ || !n_ || n_ == 0xFFFFFFFFu || !mem_ok(a_, n_ < 160 ? n_ : 160)) continue;
+                    say(" | buf"); say_dec(j_); say(" b"); say_dec(b_->binding); say(b_->type == UDR_BIND_UNIFORM_BUFFER ? " U " : " S "); say_hex(a_); say(" n "); say_dec((i64)n_); say(" w"); { const u32 *w_ = (const u32 *)a_; u32 nw_ = (u32)(n_ / 4); if (nw_ > 40) nw_ = 40; for (u32 q_ = 0; q_ < nw_; q_++) { nsh_hex16(t, w_[q_]); say(" "); say(t + 8); } } }
+                say(n317ui == 2 ? " | CARD-READER |" : " |"); }
             u32 pid = X->irp ? X->pipe : g_c5_pid[X->pipe]; const NshPipe *pp = (!X->irp && X->pipe < NSH_PIPE_N) ? &g_nsh_pipe[X->pipe] : 0;
             say("  w50 PSPROBE-DRAW #"); say_dec(k); say(" kind "); say_dec(X->kind); say(" count "); say_dec(X->count); say(" inst "); say_dec(X->ninst); say(" vs 0x"); nsh_hex16(t, X->vs); say(t + 6);
             say(" pipe "); say_dec(pid); { const UdrPipelineCreate *pcx = pp ? (pp->xpc ? pp->xpc : pp->pc) : 0; if (pcx) { say(" topo "); say_dec(pcx->topology); say(" cull "); say_dec(pcx->cull); say(" ccw "); say_dec(pcx->front_ccw);
                 say(" ztest "); say_dec(pcx->depth_test); say(" zwrite "); say_dec(pcx->depth_write); say(" zcmp "); say_dec(pcx->depth_compare); say(" bias/bounds "); say_dec(pcx->depth_bias);
-                say(" stencil "); say_dec(pcx->stencil_test); say(" ncolor "); say_dec(pcx->ncolor); for (u32 ci_ = 0; ci_ < pcx->ncolor && ci_ < 8; ci_++) { const UdrBlend *bl_ = &pcx->blend[ci_]; say(" [c"); say_dec(ci_); say(" fmt "); say_dec(pcx->color_format[ci_]); say(" wm 0x"); { char h_[20]; nsh_hex16(h_, bl_->write_mask); say(h_ + 15); } if (bl_->enable) { say(" blend "); say_dec(bl_->src_color); say("/"); say_dec(bl_->dst_color); say("/"); say_dec(bl_->op_color); say(" a "); say_dec(bl_->src_alpha); say("/"); say_dec(bl_->dst_alpha); say("/"); say_dec(bl_->op_alpha); } say("]"); }   /* n184: per-target write mask / blend */ say(" zfmt "); say_dec(pcx->depth_format); say(" clamp "); say_dec(pcx->depth_clamp); }
+                say(" stencil "); say_dec(pcx->stencil_test); if (pcx->stencil_test) { const UdrStencilFace *sf_ = &pcx->stencil_front; say(" (cmp "); say_dec(sf_->compare); say(" fail/zfail/pass "); say_dec(sf_->fail); say("/"); say_dec(sf_->depth_fail); say("/"); say_dec(sf_->pass); say(" rm "); say_dec(sf_->read_mask); say(" wm "); say_dec(sf_->write_mask); say(")"); } say(" ncolor "); say_dec(pcx->ncolor); for (u32 ci_ = 0; ci_ < pcx->ncolor && ci_ < 8; ci_++) { const UdrBlend *bl_ = &pcx->blend[ci_]; say(" [c"); say_dec(ci_); say(" fmt "); say_dec(pcx->color_format[ci_]); say(" wm 0x"); { char h_[20]; nsh_hex16(h_, bl_->write_mask); say(h_ + 15); } if (bl_->enable) { say(" blend "); say_dec(bl_->src_color); say("/"); say_dec(bl_->dst_color); say("/"); say_dec(bl_->op_color); say(" a "); say_dec(bl_->src_alpha); say("/"); say_dec(bl_->dst_alpha); say("/"); say_dec(bl_->op_alpha); } say("]"); }   /* n184: per-target write mask / blend */ say(" zfmt "); say_dec(pcx->depth_format); say(" clamp "); say_dec(pcx->depth_clamp); }
               say(" dbx "); say_dec(X->dbx); say(" db "); say_dec((i64)(X->dbn * 1000)); say(".."); say_dec((i64)(X->dbm * 1000)); }
             say(" vp "); say_dec((i64)X->vp.x); say(","); say_dec((i64)X->vp.y); say(" "); say_dec((i64)X->vp.w); say("x"); say_dec((i64)X->vp.h); say(" z "); say_dec((i64)(X->vp.min_depth * 1000)); say(".."); say_dec((i64)(X->vp.max_depth * 1000));
             say(" sc "); say_dec(X->sc.x); say(","); say_dec(X->sc.y); say(" "); say_dec(X->sc.w); say("x"); say_dec(X->sc.h); say(" pass "); say_dec(X->pw); say("x"); say_dec(X->ph); say(" ncol "); say_dec(X->ncol); say(" dep 0x"); nsh_hex16(t, X->dep); say(t + 8); say(" | push"); for (u32 q = 0; q < 32; q++) { say(q == 16 ? " / " : " "); nsh_hex16(t, X->push[q]); say(t + 8); } say(" | ioff "); say_dec((i64)X->ioff); say(" idx32 "); say_dec((i64)X->idx32); say("\n"); } }
@@ -4887,7 +5626,15 @@ static void c5_execute_b(u64 disp) {
             w47_tl_flush(X); }
         if (g_w13_daf == 1 && g_w13_ne && X->kind <= 4) { u32 um_ = w13_used(X);   /* audit w13 HAIRDEPTH (ON): the twin is used while its storage alias is newer -> alias -> twin first */
             if (um_) { if (open) { c5_emit_rec(UDR_OP_END_PASS, 0, 0); c5_twin_back_w(cur.depth.image, pzw); c5_pass_rb(&cur, npd); open = 0; npd = 0; }
+                if (dt_on()) for (u32 i_ = 0; i_ < g_w13_ne; i_++) if ((um_ >> i_ & 1) && g_w13_e[i_].tw >= 1280) dt_say(" F ", X, g_w13_e[i_].dep);
                 w13_fwd(um_); } }
+        if (g_r3_vf && r3_ck_post(k)) {   /* n492: a draw before this record wrote sampled bytes: copied out before anything else runs */
+            if (open) { c5_emit_rec(UDR_OP_END_PASS, 0, 0); c5_twin_back_w(cur.depth.image, pzw); c5_pass_rb(&cur, npd); open = 0; npd = 0; }
+            { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); } r3_ck_emit_post(k); }
+        if (dt_on()) dt_read(X);
+        if (g_r3_vf && r3_ck_due(k)) {   /* n492: the store's GPU-side check: what this record is about to read is copied out here, directly before it (outside a pass) */
+            if (open) { c5_emit_rec(UDR_OP_END_PASS, 0, 0); c5_twin_back_w(cur.depth.image, pzw); c5_pass_rb(&cur, npd); open = 0; npd = 0; }
+            { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); } r3_ck_emit(k, 0); }
         if (g_ngf_w9wd && X->kind != 6 && X->kind != 5) w9_wd_exec(X);   /* audit w9 WDCHK (dev, OFF; count only) */
         if (X->kind == 6) {   /* audit w9 WAITBAR (--ngf-wait-barrier, dev, OFF): the game's ordering point between the draws before and after it */
             g_w9_wb[1]++;
@@ -4929,8 +5676,14 @@ static void c5_execute_b(u64 disp) {
             { struct { UdrPushConstants h; u32 d[32]; } pcn; pcn.h.offset = 0; pcn.h.bytes = 128; mem_copy(pcn.d, X->push, 128); c5_emit_rec(UDR_OP_PUSH_CONSTANTS, &pcn, sizeof pcn); }
             { UdrDispatch dd = {X->gxyz[0], X->gxyz[1], X->gxyz[2]}; c5_emit_rec(UDR_OP_DISPATCH, &dd, sizeof dd); } if (g_c5_balt) c5_lwx_note(X); if (g_w13_daf) w13_disp_post(X);   /* audit w13 HAIRDEPTH */
             { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); }
+            if (g_r3_vf) r3_ck_emit(k, 1);   /* n492: what this dispatch wrote (after its barrier) */
             if (X->bf) c5_bfw_emit(X->bf - 1);   /* w46_m9_28 (--ngf-c5-buf-fwd, dev, OFF) */
-            if (X->xf_img) { UdrImageClear ic; h_memset(&ic, 0, sizeof ic); ic.image = X->xf_img; for (u32 i = 0; i < 4; i++) ic.color[i] = X->xf_col[i]; c5_emit_rec(UDR_OP_IMAGE_CLEAR, &ic, sizeof ic); }   /* w46_m9_20 proof */
+            if (X->xf_img) { UdrImageClear ic; h_memset(&ic, 0, sizeof ic); ic.image = X->xf_img; for (u32 i = 0; i < 4; i++) ic.color[i] = X->xf_col[i]; c5_emit_rec(UDR_OP_IMAGE_CLEAR, &ic, sizeof ic); if (X->xf_base) __atomic_add_fetch(&g_n322_c[8], 1, __ATOMIC_RELAXED); }   /* w46_m9_20 proof / n322: the registered image */
+            if (X->xf_base) { u32 lw = c5_xlw_get(X->xf_base), aw = 0, ah = 0, af = 0;   /* n322: the image that wrote this memory last, when it is an alias (another image than the registered one) */
+                if (lw && lw != X->xf_img && n319_alias_info(lw, X->xf_base, &aw, &ah, &af) == 2 && (X->xf_zero || af == X->xf_fmt)) { UdrImageClear ic; h_memset(&ic, 0, sizeof ic); ic.image = lw; for (u32 i = 0; i < 4; i++) ic.color[i] = X->xf_col[i]; c5_emit_rec(UDR_OP_IMAGE_CLEAR, &ic, sizeof ic); __atomic_add_fetch(&g_n322_c[9], 1, __ATOMIC_RELAXED); }
+                for (u32 q_ = 0; q_ < X->xf_mn && q_ < 3; q_++) { UdrImageClear ic; h_memset(&ic, 0, sizeof ic); ic.image = X->xf_mi[q_]; c5_emit_rec(UDR_OP_IMAGE_CLEAR, &ic, sizeof ic); __atomic_add_fetch(&g_n326_c[4], 1, __ATOMIC_RELAXED);   /* n326 COVERED IMAGES (zero fills only) */
+                    u32 lw2 = c5_xlw_get(X->xf_mb[q_]), aw2 = 0, ah2 = 0, af2 = 0; if (lw2 && lw2 != X->xf_mi[q_] && n319_alias_info(lw2, X->xf_mb[q_], &aw2, &ah2, &af2) == 2) { ic.image = lw2; c5_emit_rec(UDR_OP_IMAGE_CLEAR, &ic, sizeof ic); __atomic_add_fetch(&g_n326_c[5], 1, __ATOMIC_RELAXED); } }
+                { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); } }
             if (cso >= 0 && csid) { UdrReadback r = {csid, csmip, 0, C5_TAG_SOLO + 2 * (u32)cso + 1}; c5_emit_rec(UDR_OP_READBACK, &r, sizeof r); }
             for (u32 j = 0; g_c5_fin && j < X->nb && g_c5_prb < C5_PRB_N; j++) { const UdrBinding *b = &g_c5_b[X->b0 + j]; if (b->type != UDR_BIND_STORAGE_IMAGE) continue;   /* w60_123 timeline: what the dispatch wrote */
                 g_c5_prb_id[g_c5_prb] = b->id; g_c5_prb_n[g_c5_prb] = 0x80000000u | (k + 1); UdrReadback r = {b->id, b->base_mip, 0, C5_TAG_PASS + g_c5_prb}; c5_emit_rec(UDR_OP_READBACK, &r, sizeof r); g_c5_prb++; break; }
@@ -4957,6 +5710,7 @@ static void c5_execute_b(u64 disp) {
             if (X->twf && g_w13_daf == 1 && w13_tracked(X->twf, X->dep)) g_w13_n[6]++;   /* audit w13 HAIRDEPTH (ON): this pair is kept in step in execution order (above); the record-order forward would copy a stale alias */
             else if (X->twf) { int mz_ = w13_tww(X->dep) >= 1280; if (w50_twf_ok(X)) { c5_twin_fwd(X->twf, X->dep); g_w50_twfx_n[0]++; if (mz_) g_w13_tw[1]++; } else { g_w50_twfx_n[1]++; if (mz_) g_w13_tw[2]++; } }   /* w60_208; w50 TWFX: only when the source is still the last writer in execution order */
             if (g_ngf_c5_rtfwd && g_c5_balt && X->kind <= 2) w50_rtfwd(X);   /* w50 RTFWD (dev, OFF) */
+            if (dt_on() && dt_dep(X->dep)) dt_say(X->kind == 3 ? " P-clear " : X->nzw ? " P-ro " : " P-zw ", X, X->dep);
             c5_emit_rec(UDR_OP_BEGIN_PASS, &cur, sizeof cur); open = 1; c5_cnt(C5R_PASS, 1);
             if (X->ncol && X->col[0]) lastcol = X->col[0];
         }
@@ -5040,7 +5794,11 @@ static void c5_execute_b(u64 disp) {
             if (g_w50_dfbk && X->dep && X->dep == g_dfb_vdep && !g_dfb_dirty) { g_w8_dcl_n[0]++; if (g_w8_dcl) { g_dfb_dirty = 1; g_dfb_wpass = 1; g_w8_dcl_n[1]++; } } }   /* audit w8 DFBKDCL: the carried clear wrote the depth / stencil the DFBK snapshot was taken from (the draw itself is nzs) */
         if (X->kind == 2) { UdrDraw d = {X->count, X->ninst, X->w12vo, 0}; c5_emit_rec(UDR_OP_DRAW, &d, sizeof d); }   /* audit w12 W12-2: w12vo = 0 unless --ngf-index-offset */
         else { UdrDrawIndexed d; h_memset(&d, 0, sizeof d); d.index_buffer = X->w47ib ? X->w47ib : g_c5_ring; d.index_32bit = X->idx32; d.offset = X->ioff; d.index_count = X->count; d.instance_count = X->ninst; d.vertex_offset = (i32)X->w12vo; c5_emit_rec(UDR_OP_DRAW_INDEXED, &d, sizeof d); }
-        if (g_w50_plum_b | g_w50_xc2_b) { g_w50_plum_lps = X->ps; g_w50_plum_lvs = X->vs; }   /* w50 PLUM (dev) */
+        if (g_w50_plum_b | g_w50_xc2_b | w50_434()) { g_w50_plum_lps = X->ps; g_w50_plum_lvs = X->vs; }   /* w50 PLUM (dev) */
+        if (w50_434() && open && X->kind <= 2 && g_c5_fl >= 245 && g_c5_fl < 300 && X->vs >= 0x24fcb0000ull && X->vs < 0x24fce0000ull) {   /* n436 PDRAW (agent GROUND, dev): 883 = record-time log of the particle draws only (no GPU change); 884 = log + the pass split with a barrier after each of them (n435 without --ngf-diag-allcmp) */
+            n435_draw(X, k);
+            if (g_w50_probe_from == 884) { c5_emit_rec(UDR_OP_END_PASS, 0, 0); c5_twin_back_w(cur.depth.image, pzw); c5_pass_rb(&cur, npd); open = 0; npd = 0;
+            { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); } } }
         if (((g_w50_xc2ps && X->ps == g_w50_xc2ps) || (g_w50_xc2k1 && k >= g_w50_xc2k0 && k < g_w50_xc2k1)) && X->kind <= 2 && open && g_c5_fl >= g_w50_xc2_a && g_c5_fl < g_w50_xc2_b) {   /* n193: also every draw with record index in [K0, K1) (--ngf-diag-xc2-k) */   /* w50 XC2 per-draw (--ngf-diag-xc2-ps, dev): the target after this draw */
             c5_emit_rec(UDR_OP_END_PASS, 0, 0); c5_twin_back_w(cur.depth.image, pzw); c5_pass_rb(&cur, npd); open = 0; npd = 0;
             { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); }
@@ -5100,7 +5858,8 @@ static void c5_execute_b(u64 disp) {
         g_w50_px.act = 1; g_w50_px.k = n; g_w50_px.lastcol = lastcol; g_w50_px.nds = nds; g_w50_px.nck = nck; g_w50_px.w50ei = w50ei; g_w50_px.w50ef = w50ef; g_w50_px.ep = g_c5_ep;
         return; }
     g_w50_px.act = 0;   /* n215: the frame's execution ends here (every later call starts a new frame) */
-    if (open) { c5_emit_rec(UDR_OP_END_PASS, 0, 0); c5_twin_back_w(cur.depth.image, pzw); c5_pass_rb(&cur, npd); }   /* w60_139: before the solo texture readbacks (no READBACK inside a pass) */
+    if (open) { c5_emit_rec(UDR_OP_END_PASS, 0, 0); c5_twin_back_w(cur.depth.image, pzw); c5_pass_rb(&cur, npd); open = 0; }   /* w60_139: before the solo texture readbacks (no READBACK inside a pass) */
+    if (g_r3_vf && r3_ck_post(n)) { { UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); } r3_ck_emit_post(n); }   /* n492: written by the last draw */
     w47_tl_flush(0);   /* w47 TWINLAZY: every owed copy-back is made by the end of the frame's records (OFF: none owed) */
     open = 0;
     for (u32 i = 0; i < nso; i++) { const NgfX *X = &g_c5_x[g_c5_ord[g_c5_so_k[i]] - 1]; u32 nt = 0;   /* w60_136: the solo draws' sampled textures (the view's first level / layer) */
@@ -5115,7 +5874,7 @@ static void c5_execute_b(u64 disp) {
               if (lw && lw != di && c5_is_alias(lw)) { g_w11_dm[2]++; if (nreg) g_w11_dm[0]++; } else if (nal) g_w11_dm[1]++; }
             if (lw && lw != di && c5_is_alias(lw)) { UdrImageCopy ic; h_memset(&ic, 0, sizeof ic); ic.src = lw; ic.dst = di; ic.w = dw; ic.h = dh;
                 c5_emit_rec(UDR_OP_IMAGE_COPY, &ic, sizeof ic); UdrBarrier b = {UDR_BARRIER_ALL, 0}; c5_emit_rec(UDR_OP_BARRIER, &b, sizeof b); c5_cnt(C5R_DISPC, 1); g_c5_dlw = lw; g_c5_dlw_fl = g_c5_fl; } } }
-    if (!g_c5_fin || g_ngf_mem_wb2) nm_wb_emit(n);   /* w60_228: the window's last frame too */   /* w60_221 (P1d): this frame's GPU-written ranges -> host ring, in the frame's submission (no wait) */
+    if (!g_c5_fin || g_ngf_mem_wb2) nm_wb_emit(n); g_pf_wbk = 0;   /* w60_228: the window's last frame too */   /* w60_221 (P1d): this frame's GPU-written ranges -> host ring, in the frame's submission (no wait) */
     if (!g_c5_fin) {   /* w60_124: a history frame (--ngf-c5-frames): executed and submitted; its records leave the order list */
         if (g_ngf_c5_hshot && disp && g_c5_fl % g_ngf_c5_hshot == 0) { u32 id = 0, fmt = 0, w = 0, h = 0; int cok = 0;   /* w46_4: frame-matched NGF shot */
             if (ngf_res_rt_image(disp, &id, &fmt, &w, &h, &cok)) { u32 k = g_c5_nhs++ & 255; g_c5_hs_fl[k] = (u32)g_c5_fl; c5_prov(id, n, &g_c5_hs_nd[k], &g_c5_hs_na[k]); UdrReadback r = {id, 0, 0, C5_TAG_HSHOT + k}; c5_emit_rec(UDR_OP_READBACK, &r, sizeof r); }
@@ -5204,6 +5963,12 @@ static void c5_execute_b(u64 disp) {
     c5_say_reasons();
 }
 static void s4_pre_exec(void);
+static void c5_split_exec(u32 k) {   /* n614: execute the first k records as a segment with its own write-back and marker; they leave the order list */
+    if (g_ngf_s4) s4_pre_exec();
+    int fin = g_c5_fin; g_c5_fin = 0; g_w50_px_part = 0; g_nm_splim = k;
+    if (g_ngf_mem_wbflush) { nm_exlk_take(); c5_execute_b(0); c5_emit_rec(UDR_OP_FLUSH, 0, 0); nm_exlk_drop(); } else { c5_execute_b(0); c5_emit_rec(UDR_OP_FLUSH, 0, 0); }
+    g_nm_splim = 0; g_c5_fin = fin; __atomic_store_n(&g_w50_rmnew, 1, __ATOMIC_RELEASE);
+}
 static void c5_execute_part(void) {   /* n215 PROGEXEC: ngf_submit.c, after a submitted chunk once N new records are final (game submit thread) */
     if (!g_ngf_s3 || !__atomic_load_n(&g_c5_sub, __ATOMIC_ACQUIRE) || __atomic_load_n(&g_c5_cap, __ATOMIC_ACQUIRE) != 1 || g_c5_done) return;
     if (g_ngf_s4) s4_pre_exec();
@@ -5219,11 +5984,63 @@ static void c5_execute_part(void) {   /* n215 PROGEXEC: ngf_submit.c, after a su
    may be recorded up to two flips earlier (N152 pro_lodge: recorded one flip ahead), so recording opens after flip N - C5_LEAD.
    At flip N the frame is executed and the display buffer flipped at N is read back (e6_shot_N.bmp is the same flip). */
 enum { C5_LEAD = 3 };
-_Static_assert(C5_DTP_N == C5_LEAD + 2, "P1c-R R12: dyntex pool = C5_LEAD + 2 images");
+_Static_assert(C5_DTP_N >= C5_LEAD + 2, "P1c-R R12: dyntex pool >= C5_LEAD + 2 images");
+/* n463 (agent GROUND; switch 0x87d; dev log, no game hook, every pointer checked readable; from n452): one line per flip call for the light statistics
+   feedback (game manager *(eboot+0x8c6e580): +0x60 buffer object (+0x30 address), +0x68 label index, +0x88 expected label value, +0x70 lights, +0xe8 kept;
+   label table *(*(eboot+0xd636c18) + 0xf8008), 8 bytes per label - agent RECON, lighting.md, a2b320). */
+static void n463_flip(u64 f) {
+    if (N420_REC() && g_eboot.base) { u64 eb = (u64)g_eboot.base, M = 0, B = 0, A = 0, D = 0, T = 0, L = 0; u32 idx = 0;
+        if (plat_readable(eb + 0x8c6e580ull, 8)) M = *(const u64 *)(eb + 0x8c6e580ull);
+        if (M && !plat_readable(M, 0xf0)) M = 0;
+        if (M) { B = *(const u64 *)(M + 0x60); idx = *(const u32 *)(M + 0x68); }
+        if (B && plat_readable(B, 0x38)) A = *(const u64 *)(B + 0x30);
+        if (plat_readable(eb + 0xd636c18ull, 8)) D = *(const u64 *)(eb + 0xd636c18ull);
+        if (D && plat_readable(D + 0xf8008ull, 8)) T = *(const u64 *)(D + 0xf8008ull);
+        if (T && M && idx < 65536) L = T + (u64)idx * 8;
+        g_n463_A = (A && !(A & 3) && plat_readable(A, 7168)) ? A : 0; g_n463_L = (L && plat_readable(L, 8)) ? L : 0;
+        u32 i = g_n465_n; if (i < N465_N) { N465R *r = &g_n465_r[i]; g_n465_n = i + 1; r->flip = (u32)g_ngf_flips; r->mxtag = g_n465_mx; r->stale = g_n465_stale; r->lbl = g_n465_lbl; r->us = plat_ticks() * 1000000ull / plat_ticks_per_sec();
+            r->lights = r->kept = r->expect = r->nz = r->cut = r->lh = 0; r->pixsum = 0;
+            if (M) { r->lights = *(const u32 *)(M + 0x70); r->kept = *(const u32 *)(M + 0xe8); r->expect = *(const u32 *)(M + 0x88);
+                u64 P = *(const u64 *)(M + 0x78); if (P && r->lights && r->lights <= 64 && plat_readable(P, (u64)r->lights * 8)) r->lh = (u32)c5_hash((const u8 *)P, (u64)r->lights * 8); }
+            if (g_n463_A) { const u32 *w = (const u32 *)g_n463_A; for (int k = 0; k < 64; k++) { r->pixsum += w[k]; if (w[k]) r->nz++; } }
+            if (plat_readable(eb + 0xd75f3c0ull, 0x10 + 0x740)) r->cut = *(const u32 *)(eb + 0xd75f3d0ull + 0x70c); }
+        return; }
+    if (g_ngf_c5_probeps != 0x87d || !g_eboot.base) return; u64 eb = (u64)g_eboot.base;
+    say("n463 LS flip "); say_dec((i64)g_ngf_flips); say(" call "); say_dec((i64)f); u64 M = 0, B = 0, A = 0, D = 0, T = 0, L = 0; u32 idx = 0;
+    if (plat_readable(eb + 0x8c6e580ull, 8)) M = *(const u64 *)(eb + 0x8c6e580ull);
+    if (M && plat_readable(M, 0xf0)) { B = *(const u64 *)(M + 0x60); idx = *(const u32 *)(M + 0x68); }
+    if (B && plat_readable(B, 0x38)) A = *(const u64 *)(B + 0x30);
+    if (plat_readable(eb + 0xd636c18ull, 8)) D = *(const u64 *)(eb + 0xd636c18ull);
+    if (D && plat_readable(D + 0xf8008ull, 8)) T = *(const u64 *)(D + 0xf8008ull);
+    if (T && M && idx < 65536) L = T + (u64)idx * 8;
+    g_n463_A = (A && !(A & 3)) ? A : 0; g_n463_L = (L && plat_readable(L, 8)) ? L : 0;
+    say(" A "); say_hex(A); say(" L "); say_hex(L);
+    if (M && plat_readable(M, 0xf0)) { say(" lights "); say_dec((i64)*(const int *)(M + 0x70)); say(" kept "); say_dec((i64)*(const int *)(M + 0xe8)); say(" exist "); say_dec((i64)*(const u8 *)(M + 0x6c));
+        say(" label "); say_dec((i64)idx); say(" expect "); say_dec((i64)*(const u32 *)(M + 0x88)); if (g_n463_L) { say(" labelnow "); say_dec((i64)*(const u32 *)g_n463_L); } }
+    if (A && plat_readable(A, 7168)) { const u32 *w = (const u32 *)A; u64 sum = 0; u32 nz = 0; for (int i = 0; i < 64; i++) { sum += w[i]; if (w[i]) nz++; }
+        say(" h768 "); say_hex(c5_hash((const u8 *)A, 768)); say(" pixsum "); say_dec((i64)sum); say(" nz "); say_dec((i64)nz); say(" wbn "); say_dec((i64)g_n463_wbn); }
+    else say(" A-UNREADABLE");
+    { u64 V = eb + 0xd75f3d0ull; if (plat_readable(eb + 0xd75f3c0ull, 0x10 + 0x740)) { say(" cut "); say_dec((i64)*(const u32 *)(V + 0x70c)); } }
+    say(" us "); say_dec((i64)(plat_ticks() * 1000000ull / plat_ticks_per_sec())); say("\n");
+}
+static void n456_hex(char *t, u32 v) { for (int i = 0; i < 8; i++) t[i] = "0123456789abcdef"[(v >> (28 - 4 * i)) & 15]; t[8] = 0; }
+/* n456 SOCHK (agent GROUND, switch 0x873, read-only): at flip f the windows recorded before flip f - 1 .. f (the game read them during this frame) are looked at in game RAM */
+static void n456_flip(void) {
+    if (NGF_SO_OFF(g_ngf_c5_probeps)) return; u32 fl = (u32)g_ngf_flips; static volatile u32 s_l;
+    for (u32 i = 0; i < 256; i++) { u64 a = g_n456_w[i].a; u32 n = g_n456_w[i].n; if (!a || g_n456_w[i].fl + 2 != fl) continue;   /* recorded in frame f - 1 (flips counted then: f - 2), read by the game in frame f */
+        if (!plat_readable(a, n)) { g_n456_c[6]++; continue; }
+        u32 f0 = 0, f1 = 0, fo = 0, nzw = 0; const u32 *w = (const u32 *)a;
+        for (u32 t = 0; t + 48 <= n; t += 48) { u32 fg = w[t / 4 + 3] & 0xFF; if (fg == 0) f0++; else if (fg == 1) f1++; else fo++; for (u32 q = 0; q < 12; q++) if (w[t / 4 + q]) { nzw++; break; } }
+        g_n456_c[0]++; g_n456_c[1] += n / 48; g_n456_c[2] += f0; g_n456_c[3] += f1; g_n456_c[4] += fo; if (!nzw) g_n456_c[5]++;
+        if (__atomic_add_fetch(&s_l, 1, __ATOMIC_RELAXED) <= 16) { char t_[12]; say("n456 SOCHK flip "); say_dec((i64)fl); say(" window "); say_hex(a); say(" triangles "); say_dec((i64)(n / 48)); say(" flag0 "); say_dec((i64)f0); say(" flag1 "); say_dec((i64)f1); say(" other "); say_dec((i64)fo);
+            say(" non-zero triangles "); say_dec((i64)nzw); say(" first vertex"); for (u32 q = 0; q < 4; q++) { n456_hex(t_, w[q]); say(" "); say(t_); } say("\n"); } }
+}
 static void ngf_c5_flip(u64 disp) {
     static u64 s_calls; u64 f = ++s_calls;   /* w60_116: f = the game's f-th flip call (game thread) */
     w46_tier_assert();   /* w46_m9_4c HOOK (one line): --ngf-mem-tier given + ring created + tier never decided -> stop (exit 76), never silent */
     w50_ev(21, f, 0);   /* w50 TIMELINE: ngf_c5_flip entry */
+    n456_flip();   /* n456 (agent GROUND): stream-out windows checked in game RAM */
+    n463_flip(f);   /* n463 (agent GROUND, dev, switch 0x87d) */
     if (g_ngf_s3) s3_flip(f);   /* w46 M10 (dev): continuous execution keeps the window's last frame ahead */
     w50_ev(22, f, 0);   /* w50 TIMELINE: after s3_flip */
     u32 N = g_ngf_c5_frame;
@@ -5259,7 +6076,7 @@ static void ngf_c5_flip(u64 disp) {
     if (f + C5_LEAD == F0) {
         if (!g_c5_ring) { g_c5_ring = c5_new_id(); if (!g_c5_ring) { say("  NGF C5: no resource id for the ring\n"); g_c5_done = 1; return; }
             w46_size_decide();   /* w60_259 B / w60_263: before the ring exists; w46_m9_4c: = if (tier) c5_tier_decide(); else if (budget) c5_budget_decide(); shared with s3_open0 (ngf_s3.c) */
-            UdrBufferCreate bc = {g_c5_ring, UDR_BUF_STORAGE | UDR_BUF_UNIFORM | UDR_BUF_INDEX | UDR_BUF_TRANSFER, C5_PERMR + g_c5_circ0};   /* = C5_RING_BYTES + (C5_PERMR - C5_PERM) at the default */ c5_emit_rec(UDR_OP_BUFFER_CREATE, &bc, sizeof bc); w47_gd_setup();
+            c5_ring_create(); w47_gd_setup();
             UdrBufferFill bf; h_memset(&bf, 0, sizeof bf); bf.buffer = g_c5_ring; bf.bytes = C5_ALIGN; c5_emit_rec(UDR_OP_BUFFER_FILL, &bf, sizeof bf);
             if (g_ngf_c5_dimg && !g_c5_dimg) { g_c5_dimg = c5_new_id(); if (g_c5_dimg) { UdrImageCreate dc; h_memset(&dc, 0, sizeof dc); dc.id = g_c5_dimg; dc.type = UDR_IMG_2D; dc.format = UDR_FMT_R8G8B8A8_UNORM; dc.width = 4; dc.height = 4; dc.depth_or_layers = 1; dc.mips = 1; dc.usage = UDR_USE_SAMPLED | UDR_USE_TRANSFER;   /* w46_m9_18 */
                 c5_emit_rec(UDR_OP_IMAGE_CREATE, &dc, sizeof dc); UdrImageClear dz; h_memset(&dz, 0, sizeof dz); dz.image = g_c5_dimg; c5_emit_rec(UDR_OP_IMAGE_CLEAR, &dz, sizeof dz); } }
@@ -5372,6 +6189,28 @@ static float w50_f16(u32 h, u32 *inf) { u32 e = (h >> 10) & 31, m = h & 1023; if
     if (!e) return (float)m * (1.0f / 16777216.0f); v.u = ((h & 0x8000u) << 16) | ((e + 112) << 23) | (m << 13); return v.f; }
 static float w50_f11(u32 x, u32 mb, u32 *inf) { u32 e = (x >> mb) & 31, m = x & ((1u << mb) - 1); if (e == 31) { (*inf)++; return 0; } union { u32 u; float f; } v;
     if (!e) return (float)m / (float)(1u << mb) * (1.0f / 16384.0f); v.u = ((e + 112) << 23) | (m << (23 - mb)); return v.f; }
+/* n434 FRING: once per flip the game's two 32x8 exposure targets (menu addresses) are read; when their mean jumps (> 0.3 and > 20 x the last
+   value) the ring's slots of the last 8 flips are summarised, one line per pass in execution order (at most 3 dumps). */
+static void n434_check(void) {
+    static float prev; float v = 0; u32 inf = 0;
+    for (u32 t = 0; t < 2; t++) { u64 b = t ? 0x24f572900ull : 0x24f572700ull; if (!mem_ok(b, 16)) continue; float s = 0; for (u32 i = 0; i < 8; i++) s += w50_f16(((const u16 *)b)[i], &inf); s /= 8; if (s > v) v = s; }
+    float p = prev; prev = v; const u8 *map = (const u8 *)udr_fring_map;
+    if (!(v > 0.3f && p > 0.0f && v > 20.0f * p) || !map || g_n434_dumps >= 3) return;
+    g_n434_dumps++; say("  n434 FRING SPIKE at flip "); say_dec((i64)g_c5_fl); say(" exposure_x1000 "); say_dec((i64)(v * 1000)); say(" before "); say_dec((i64)(p * 1000)); say("\n");
+    u32 k = g_n434_k, n = k < 2048 ? k : 2048;
+    for (u32 z = k - n; z != k; z++) { u32 q = z & 2047; if (g_n434_m[q].fl + 8 < g_c5_fl) continue;
+        u32 w = udr_fring_info[q][0], h = udr_fring_info[q][1], fmt = udr_fring_info[q][2]; if (!w) continue;
+        u32 bpp = udr_format_bytes(fmt); int hf = fmt == UDR_FMT_R16G16B16A16_FLOAT, rf = fmt == UDR_FMT_R11G11B10_FLOAT; if (!hf && !rf && bpp != 4) continue;
+        const u8 *s = map + (u64)q * 48 * 27 * 8; double sum = 0; float mx = 0; u32 hot = 0, one = 0, nan = 0;
+        for (u32 i = 0; i < 48 * 27; i++, s += bpp) { float r, g, b;
+            if (hf) { const u16 *t = (const u16 *)s; r = w50_f16(t[0], &nan); g = w50_f16(t[1], &nan); b = w50_f16(t[2], &nan); }
+            else if (rf) { u32 x = *(const u32 *)s; r = w50_f11(x & 0x7FF, 6, &nan); g = w50_f11((x >> 11) & 0x7FF, 6, &nan); b = w50_f11(x >> 22, 5, &nan); }
+            else { r = s[0] / 255.0f; g = s[1] / 255.0f; b = s[2] / 255.0f; }
+            float l = 0.2126f * r + 0.7152f * g + 0.0722f * b; sum += l; if (l > mx) mx = l; hot += l > 4.0f; one += l > 0.9f; }
+        char t[20]; say("  n434 FR flip "); say_dec((i64)g_n434_m[q].fl); say(" slot "); say_dec((i64)z); say(" draws "); say_dec((i64)g_n434_m[q].nd); say(" img "); say_dec((i64)g_n434_m[q].id); say(" "); say_dec(w); say("x"); say_dec(h); say(" fmt "); say_dec(fmt);
+        say(" mean "); say_dec((i64)(sum * 1000 / 1296)); say(" max "); say_dec((i64)(mx * 1000)); say(" hot4 "); say_dec(hot); say(" bright "); say_dec(one); say(" nan "); say_dec(nan);
+        nsh_hex16(t, g_n434_m[q].vs); say(" vs "); say(t + 6); nsh_hex16(t, g_n434_m[q].ps); say(" ps "); say(t + 6); say("\n"); }
+}
 static void w50_plumd_rb(u32 q, u32 w, u32 h, u32 fmt, const void *px, u64 bytes) {   /* w50 PLUMD (dev) */
     u32 bpp = udr_format_bytes(fmt); char t[20];
     say("  w50 PLUMD flip "); say_dec((i64)g_w50_plum_fl[q]); say(" pass "); say_dec((i64)g_w50_plum_ps[q]); nsh_hex16(t, g_w50_plum_dp[q]); say(" dep 0x"); say(t + 8); say(" "); say_dec(w); say("x"); say_dec(h); say(" fmt "); say_dec(fmt);
@@ -5522,7 +6361,7 @@ static void ngf_c5_install(void) {
     if (g_ngf_c5_lwexec) { g_c5_alt = (C5Alt *)calloc(C5_ALT_N, sizeof(C5Alt)); g_c5_balt = (u32 *)calloc(C5_B_N, 4); g_c5_bbase = (u64 *)calloc(C5_B_N, 8);   /* w60_168 */
         if (!g_c5_alt || !g_c5_balt || !g_c5_bbase) { g_c5_alt = 0; g_c5_balt = 0; g_c5_bbase = 0; say("  NGF C5: --ngf-c5-lwexec allocation failed - off\n"); } }
     if (g_w50_dgen && !g_w50_dgk) g_w50_dgk = (u64 *)calloc(65536, 8); if (g_w50_dgx && !g_w50_dgxa) g_w50_dgxa = (u64 *)calloc(65536, 8); if (g_w50_dglate && !g_w50_dgsl) g_w50_dgsl = (u64 *)calloc(65536 * 2, 8);
-    if (g_w50_dgen && !g_ngf_c5_solo && !g_w50_dsb && !g_c5_bsn) g_c5_bsn = (u32 *)calloc(C5_B_N, 4);   /* n249: DGEN alone keeps a 32-bit draw-call hash per binding (2 MB), no snapshot ring / shader-state arrays */
+    if ((g_w50_dgen || OW_ORA()) && !g_ngf_c5_solo && !g_w50_dsb && !g_c5_bsn) g_c5_bsn = (u32 *)calloc(C5_B_N, 4);   /* n249: DGEN alone keeps a 32-bit draw-call hash per binding (2 MB), no snapshot ring / shader-state arrays */
     if (g_ngf_c5_solo || g_w50_dsb) { g_c5_sn = (C5Sn *)calloc(C5_SN_N, sizeof(C5Sn)); g_c5_bsn = (u32 *)calloc(C5_B_N, 4); g_c5_xsh = (NgfSh *)calloc(C5_X_N, sizeof(NgfSh));
         if (!g_c5_sn || !g_c5_bsn || !g_c5_xsh) { g_c5_sn = 0; g_c5_bsn = 0; g_c5_xsh = 0; g_ngf_c5_solo = 0; say("  NGF C5: solo allocation failed - solo off\n"); } }
     g_c5_dd = (C5Dd *)calloc(C5_DD_N, sizeof(C5Dd)); g_c5_pid = (u32 *)calloc(NSH_PIPE_N, 4); g_c5_dg = (C5Dg *)calloc(C5_X_N, sizeof(C5Dg));
@@ -5534,6 +6373,7 @@ static void ngf_c5_install(void) {
     say("  NGF C5: CE-backed words from the game's payload "); say(g_ngf_c5_cepay ? "on" : "off (--ngf-c5-no-cepay)"); say(", dynamic textures from game memory "); say(g_ngf_c5_dyntex ? "on" : "off (--ngf-c5-no-dyntex)"); say(", cube images as 2D-array views "); say(g_ngf_cube_arr ? "on" : "off (--ngf-c5-no-cube-array)"); say("\n");
     say("  NGF C5 (--ngf-c5-frame, development): flip "); say_dec((i64)g_ngf_c5_frame); say(" is rendered by NGF alone (offscreen, read back to ngf_frame_");
     say_dec((i64)g_ngf_c5_frame); say(".bmp)\n");
+    if (N468_ON()) { g_w13_daf = 1; say("  n420 COMBINED (= n468 without the per-flip light record; switch 0x86f / 0x86e; 0x86d = 0x86f + record, dev): label rule + hair-depth repair (HAIRDEPTH forward ON) + PERF 0x7f7"); say(N420_DZ() ? " + PERF depth-copy route (0x7fa)\n" : " (0x86e: without the depth-copy route)\n"); }
     s3_install(); s4_install();   /* w46 M10 / M11 (--ngf-s3 / --ngf-s4, dev, default OFF) */
 }
 /* w60_259 B: the budget decision (once, before the C5 ring and the host ring exist). Fixed sizes as asked; 'auto' = the largest of
@@ -5578,6 +6418,12 @@ static void c5_tier_decide(void) {
     u64 vu = 0, vb = 0; int hv = g_nr_vk && udr_vram_usage(g_nr_vk, &vu, &vb);
     u64 msr = g_nr_vk ? udr_max_storage_range(g_nr_vk) : 0, mal = 0, mbf = 0, hdl = 0, hmx = 0; int hl = g_nr_vk && udr_dev_limits(g_nr_vk, &mal, &mbf, &hdl, &hmx);
     int t = g_ngf_mem_tier > 0 ? g_ngf_mem_tier : 0; const char *why = "asked";
+    { u64 lim_ = 6ull << 30; g_n295_lv = g_n295_lvopt >= 0 ? g_n295_lvopt : ((hv && vb && vb < lim_) || (hl && hdl && hdl < lim_));   /* n295 LOWVRAM: auto = VK_EXT_memory_budget device-local budget or device-local heaps under 6 GB */
+      if (g_nr_vk) udr_set_mem_fallback(g_nr_vk, !g_n295_nomf);
+      say("    n295 LOWVRAM (dev): "); say(g_n295_lv ? "ON" : "off"); say(g_n295_lvopt < 0 ? " (auto: device-local budget " : g_n295_lvopt ? " (asked: --ngf-mem-lowvram on; budget " : " (asked: --ngf-mem-lowvram off; budget ");
+      if (hv) { say_dec((i64)(vb >> 20)); say(" MB"); } else say("n/a"); say(", heaps "); say_dec((i64)(hdl >> 20)); say(" MB, limit 6144 MB)");
+      say(g_n295_lv ? (g_n297_nogd ? " -> C5 circular part 512 MB (or --ngf-mem-tier-circ), G-DIFF off (--ngf-lowvram-nogdiff), IMMUT pool 256 MB" : " -> C5 circular part 512 MB (or --ngf-mem-tier-circ), G-DIFF shadow in system memory (n297; 768 MB VRAM freed), IMMUT pool 256 MB") : ""); say(g_n295_lv && g_n295_ringsys ? ", C5 ring + IMMUT pool in system memory" : "");
+      say(g_n295_nomf ? "; MEMFALL OFF (--udr-no-memfall)\n" : "; MEMFALL on (refused device-local allocations go to system memory)\n"); }
     if (g_ngf_mem_budget) { say("    w60_263 TIER: --ngf-mem-budget is ignored - --ngf-mem-tier owns the sizing (conflict reported)\n"); g_ngf_mem_budget = 0; }
     if (g_ngf_mem_tier < 0) { u64 h = hv && vb > vu ? vb - vu : 0;
         if (!hv) { t = 0; why = "auto: no VK_EXT_memory_budget figures -> off"; }
@@ -5589,13 +6435,14 @@ static void c5_tier_decide(void) {
         say("    w60_263 TIER "); say(c5_tier_nm[t]); say(" REFUSED: "); say(bad); say(" (device limit read at run time) - trying the next lower tier\n"); why = "lowered by a device limit"; }
     g_c5_tier_on = t; g_c5_permr = kept[t] << 20; g_c5_circ0 = C5_BULK + (circ_of[t] << 20); g_nm_hring = wb[t] << 20;
     if (g_w47_full) {   /* w47 F1 (--ngf-mem-full, dev, OFF): kept region 768 MB with a 32768-entry span map (F1c), circular part 1024 MB, host write-back ring 256 MB (user 10.61), larger write-back queues. Needs --ngf-mem-tier full; a device limit is reported, nothing smaller is tried */
-        u64 k = 768ull << 20, cz = C5_BULK + (1024ull << 20), ring = k + cz;   /* F1c: circular 1024 MB (P39: 768 full, demand 774-799 MB) */ const char *bad = t != 2 ? "needs --ngf-mem-tier full" : msr && msr < k ? "kept region 768 MB > maxStorageBufferRange" : hl && mal && mal < ring ? "ring 2176 MB > maxMemoryAllocationSize" : hl && mbf && mbf < ring ? "ring 2176 MB > maxBufferSize" : 0;
+        u64 k = 768ull << 20, cz = C5_BULK + ((u64)(g_n295_lv ? (g_ngf_mem_tier_circ ? g_ngf_mem_tier_circ : 512) : 1024) << 20), ring = k + cz;   /* n295: circular 512 MB in the low-VRAM profile (high-water 240-366 MB in the 11-scene suite) */   /* F1c: circular 1024 MB (P39: 768 full, demand 774-799 MB) */ const char *bad = t != 2 ? "needs --ngf-mem-tier full" : msr && msr < k ? "kept region 768 MB > maxStorageBufferRange" : hl && mal && mal < ring ? "ring 2176 MB > maxMemoryAllocationSize" : hl && mbf && mbf < ring ? "ring 2176 MB > maxBufferSize" : 0;
         if (bad) { say("  w47 FULL (--ngf-mem-full): NOT ACTIVE - "); say(bad); say(" (limits read at run time); the 16 MB path stays\n"); g_w47_full = 0; }
         else { if (g_w50_rauto && g_w47_fring == 256) {   /* w50 RINGAUTO (--ngf-mem-ring-auto, dev, OFF): 512 MB write-back ring only with room to spare */
                 PlatMemStatus ms_; ms_.len = sizeof ms_; u64 tot_ = 0, av_ = 0; if (GlobalMemoryStatusEx(&ms_)) { tot_ = ms_.phys_total; av_ = ms_.phys_avail; }
                 int big_ = tot_ >= (15ull << 30) && av_ >= (6ull << 30); if (big_) g_w47_fring = 512;
                 say("  w50 RINGAUTO (--ngf-mem-ring-auto): physical memory "); say_dec((i64)(tot_ >> 20)); say(" MB, available "); say_dec((i64)(av_ >> 20)); say(big_ ? " MB -> host write-back ring 512 MB\n" : " MB -> host write-back ring 256 MB (512 needs >= 15 GB total and >= 6 GB available)\n"); }
-            g_c5_permr = k; g_c5_circ0 = cz; g_nm_hring = (u64)g_w47_fring << 20;   /* user 10.61: 256 MB; --ngf-mem-full-ring for the larger-ring test (10.63) */ g_nm_wbcap = NM_WB_MAX; g_nm_wbpcap = NM_WBP_MAX; if (!g_nm_nspan) g_nm_mapn = NM_MAP_MAX; } }   /* (span map size only before the first span) */
+            g_c5_permr = k; g_c5_circ0 = cz; g_nm_hring = (u64)g_w47_fring << 20;   /* user 10.61: 256 MB; --ngf-mem-full-ring for the larger-ring test (10.63) */ g_nm_wbcap = NM_WB_MAX; g_nm_wbpcap = NM_WBP_MAX; if (!g_nm_nspan) g_nm_mapn = (g_ngf_c5_probeps == 0x8ea || g_ngf_c5_probeps == 0x8ed) ? 4096u : NM_MAP_MAX; } }   /* (span map size only before the first span) */
+    if (g_n295_lv) { g_n295_impool = 256ull << 20; if (g_w47_gd && g_n297_nogd) { say("  w47 G-DIFF (--ngf-mem-gdiff): NOT ACTIVE - n295 low-VRAM profile (write-back pieces are copied whole, as without G-DIFF)\n"); g_w47_gd = 0; } }   /* n295 */
     if (g_w47_gd && !g_w47_full) { say("  w47 G-DIFF (--ngf-mem-gdiff): NOT ACTIVE - needs --ngf-mem-full active\n"); g_w47_gd = 0; }
     if (g_w47_gc) { if (!g_w47_gd) { say("  w47 GPUCLASS (--ngf-mem-gpuclass): NOT ACTIVE - needs --ngf-mem-gdiff active\n"); g_w47_gc = 0; }
         else say("  w47 GPUCLASS (--ngf-mem-gpuclass, dev, MEASUREMENT ONLY, route C): ACTIVE - G-DIFF write-back bytes and CPU-changed words per span, classified by the PS4 protection of the game's mapping (no protection change)\n"); }
@@ -5620,10 +6467,11 @@ static void c5_budget_report(void) {   /* at the report: the same figures now (V
     say(" MB (peak "); say_dec((i64)(pm.priv_peak >> 20)); say("), RAM free "); say_dec((i64)(pm.sys_avail >> 20)); say(" of "); say_dec((i64)(pm.sys_total >> 20));
     say(" MB, commit free "); say_dec((i64)(pm.commit_avail >> 20)); say(" of "); say_dec((i64)(pm.commit_total >> 20)); say(" MB\n");
 }
+#include "ngf_lim_rep.c"
 static void ngf_c5_report(void) { if (!(g_ngf_c5_frame || g_c5_done)) return;
     if (g_c5_fatal) { if (!c5_lock_try_ms(100)) { nm_cnt(NM_C5TRYF, 1); say("  NGF C5 / P1 report SKIPPED: the C5 lock was still held when the run stopped (crash / fatal path; w60_259 F5)\n"); return; }
         c5_unlock(); }   /* w60_259 F5: free now -> the report may take it as before */
-    c5_say_reasons(); c5_budget_report(); }
+    c5_say_reasons(); c5_budget_report(); lim_report(); }
 
 #include "ngf_s2.c"   /* w46 S2 (--ngf-sync-log, dev, default OFF): typed sync records + completion thread, log only */
 #include "ngf_s4.c"   /* w46 M11 (--ngf-s4, dev, default OFF): S4 write mode - NGF writes labels / data / flip state at its completion */

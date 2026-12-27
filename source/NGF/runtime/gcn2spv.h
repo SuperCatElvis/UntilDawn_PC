@@ -208,6 +208,9 @@ typedef struct {
        integer, 2 signed integer). Non-zero: that MRT export is an integer output (raw export bits; a compressed export holds two
        16-bit integers per dword), as the Vulkan attachment's numeric type requires. 0 everywhere = the float outputs as before. */
     u8 ps_mrt_int[8];
+    /* n635 (w50 27 Dec): CB_SHADER_MASK with a hole (bit s = colour slot s has a non-zero nibble). The GPU's export k goes to the
+       k-th such slot (SPI packs SPI_SHADER_COL_FORMAT, CB_SHADER_MASK stays per slot). 0 = no hole: export k is slot k. */
+    u32 ps_cb_slots;
     /* w50 S1 (NGF --ngf-aamask): the game's sample mask on a single-sample target, as a 4-bit pixel mask of each 2x2 quad (bit 0 X0Y0, 1 X1Y0,
        2 X0Y1, 3 X1Y1). 0 or 0xF = every pixel. Otherwise the pixels outside it are demoted to helpers at the start (they still help their
        quad's derivatives, as uncovered pixels do on the GPU, but write nothing). */
@@ -231,6 +234,8 @@ extern int udr_res_smrd_lit_dw;   /* audit w12 W12-3 (renderer/udr_shader_res.c)
     | (g2s_rtcmp ? 16u : 0u) | (g2s_pkrtz ? 32u : 0u) | (g2s_native_pcf ? 64u : 0u) | (udr_res_smrd_lit_dw ? 128u : 0u)))
 extern int g2s_native_spantab, g2s_native_wext, g2s_pkrtz;   /* w60_248 (--ngf-mem-spantab / --ngf-mem-wext, dev, off): span-table lookup + written-extent atomics */
 extern unsigned long long g2s_diag_bigpos[2]; extern volatile unsigned g2s_diag_bigpos_n;   /* w50 BIGPOS (dev) */
+#define G2S_SO_BINDING 45   /* n453 (agent GROUND, switch 0x873): the stream-out target of a native geometry stage (gsn_flags bit 1): written storage buffer, 48 bytes per input primitive */
+#define G2S_GSN_SO 0x80000000u   /* n453: g2s_gsn_copymap sets this bit in *nparam when the copy VS also stores its position components to the stream-out buffer */
 #define G2S_BIAS_BINDING 47   /* N81: native-mode loop guard / loop control experiment modes */
 extern volatile unsigned long g2s_lk_tag_tid; extern volatile unsigned long long g2s_lk_wait[2], g2s_lk_hold[2], g2s_lk_n[2], g2s_lk_cont[2];   /* N55: shared translator lock (dev) */   /* N43: program extent by the decoder end rule (0 = none within maxdw) */
 

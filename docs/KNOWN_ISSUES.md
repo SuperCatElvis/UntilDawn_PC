@@ -1,4 +1,4 @@
-# Known issues — v0.5.1
+# Known issues
 
 [← Back to README](../README.md)
 
@@ -6,6 +6,37 @@ This is still an early, work-in-progress test release, and several issues are st
 
 ---
 
+## v0.6.0 Pre-Release 2
+
+These apply to the v0.6.0 pre-release. The rest of this page describes v0.5.x.
+
+### Freezes on a first playthrough
+- **The first time some scene changes are reached, the picture can freeze for several seconds** (up to about 7 seconds measured on the development PC with an empty driver cache). The game has not crashed: wait.
+- The cause is the graphics driver building some effect pipelines at their first use. They are recorded on your PC and prepared during the start screen from the next start on. They cannot be shipped with the download, because the record contains translated game shaders.
+- A later chapter has its own such pipelines, so this can happen again in new content.
+
+### Start-up
+- The first start prepares shaders. It can take from under a minute to several minutes, depending on the processor and on the graphics driver's cache.
+
+### Performance
+- **Pre-Release 2 is typically around 10% slower than Pre-Release 1.1 at 2560x1440.** This is an approximate figure worked out from separate test walks on the development PC, not a direct side-by-side measurement, and it varies by scene and from run to run. Winning the speed back is a priority for the next release.
+
+### Other known issues
+- Rarely, `Config\settings.ini` can lose its contents when the program rewrites it (seen once in testing); the game folder then has to be chosen again. Saves are not written this way.
+- Sam's hair strands can briefly come loose or trail behind her head while she moves, at the same moments in each playthrough (for example in the prologue: walking up the stairs, walking through the doorway, after calling for Hannah). Beth's hair can do the same.
+- Right after the call for Hannah in the prologue, a single frame can show almost nothing except what looks like a character's hair.
+- Skipping the first intro shot can remove the lodge music and ambience (also in Pre-Release 1.1).
+- Experimental launcher (`UntilDawnLauncher.exe`, optional): saving in the launcher before the game's first run writes a short `settings.ini` without the commented template.
+- Low frame rate in heavy scenes.
+- Speckles on Sam's beanie; dialogue choice icons look thicker than on the PS4; occasionally a glint shows as a button prompt.
+- Tested on one PC only (NVIDIA). AMD and Intel graphics cards and real low-video-memory cards are not tested.
+
+### Updating
+- Pre-Release 2 is installed by hand (see `INSTALLATION.txt`). The built-in updater of earlier versions does not offer it.
+
+---
+
+## v0.5.x
 ## Not fixed yet: game memory that is occasionally overwritten
 
 This is the main cause of the remaining crashes, and it is **not fixed in v0.3.0**.

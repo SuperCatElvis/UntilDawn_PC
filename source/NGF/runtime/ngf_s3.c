@@ -51,13 +51,14 @@ static void w46_size_decide(void) {
 }
 static void w46_tier_assert(void) {
     if (!g_ngf_mem_tier || !g_c5_ring || __atomic_load_n(&g_w46_tier_said, __ATOMIC_ACQUIRE)) return;
-    say("  FATAL (w46_m9_4c): --ngf-mem-tier was given but the C5 ring was created without the tier decision (no 'w60_263 TIER' line) - stopping (exit 76)\n");
-    plat_exit(76);
+    __atomic_store_n(&g_w46_tier_said, 1, __ATOMIC_RELEASE);
+    if (!g_ud_release) { say("  FATAL (w46_m9_4c): --ngf-mem-tier was given but the C5 ring was created without the tier decision (no 'w60_263 TIER' line) - stopping (exit 76)\n"); plat_exit(76); }
+    say("  WARNING (w46_m9_4c): the C5 ring was created without the memory-tier decision - the run goes on with the default sizes (n287: a player start never stops on this developer check)\n");
 }
 static void s3_open0(void) {
     if (!g_c5_ring) { g_c5_ring = c5_new_id(); if (!g_c5_ring) { say("  NGF S3 --ngf-c5-open0: no resource id for the ring - off\n"); return; }
         w46_size_decide();   /* w46_m9_4c (Q30 INVALID): open0 never ran the w60_259 budget / w60_263 tier decision and kept the fixed 768 MB ring */
-        UdrBufferCreate bc = {g_c5_ring, UDR_BUF_STORAGE | UDR_BUF_UNIFORM | UDR_BUF_INDEX | UDR_BUF_TRANSFER, C5_PERMR + g_c5_circ0}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &bc, sizeof bc); w47_gd_setup();   /* = ngf_c5_flip's size (= C5_RING_BYTES at the defaults) */
+        c5_ring_create(); w47_gd_setup();   /* = ngf_c5_flip's size (= C5_RING_BYTES at the defaults) */
         UdrBufferFill bf; h_memset(&bf, 0, sizeof bf); bf.buffer = g_c5_ring; bf.bytes = C5_ALIGN; c5_emit_rec(UDR_OP_BUFFER_FILL, &bf, sizeof bf);
         if (g_ngf_c5_append) { g_c5_ctr = c5_new_id(); if (g_c5_ctr) { UdrBufferCreate cc = {g_c5_ctr, UDR_BUF_STORAGE | UDR_BUF_TRANSFER, C5_CTR_BYTES}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &cc, sizeof cc);
             UdrBufferFill cf; h_memset(&cf, 0, sizeof cf); cf.buffer = g_c5_ctr; cf.bytes = C5_CTR_BYTES; c5_emit_rec(UDR_OP_BUFFER_FILL, &cf, sizeof cf); } }

@@ -6,3 +6,9 @@ SetTextColor
 SetBkMode
 SetBkColor
 PatBlt
+CreateCompatibleDC
+CreateCompatibleBitmap
+SelectObject
+GetDIBits
+DeleteObject
+DeleteDC

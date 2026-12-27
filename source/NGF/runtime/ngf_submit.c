@@ -6,6 +6,7 @@ static void nsh_dc_class(u32 type, const u32 *w, u32 dw, int tr);   /* ngf_shade
 static void nsh_shape_ref(u32 tp, const u32 *w, u32 dw);   /* ngf_shader.c (C4c measurement) */
 static u32 nsh_shape_canon(u32 type, const u32 *w, u32 dw); static u64 nsh_m(u64 h, u64 v);
 static void nsh_sp_submit(NgfDraw *d, const u64 *nv, const NgfShCh *ch, u32 nch, u32 lost);   /* ngf_shader.c (C4c-2) */
+static u64 g_n325_ck; static u32 g_n325_sk;   /* n325 UIORD (diagnostic) */
 static void ngf_c5_submit(const NgfDraw *d, u32 n); static void c5_execute_part(void); static u32 g_w50_pex; static u32 g_w50_xsub; static u64 g_w50_xsubn, g_w50_nsubc, g_w50_nsubm;   /* n265 EXECSUB (--ngf-c5-execsub, dev, OFF): every game submit call's records are executed at its end - the IR order becomes [uploads S1][records S1][uploads S2][records S2]..., so memory uploaded at a later submission (spans / read-mirror pages, one copy per address) can never be read by an earlier submission's draws (w45 harness r1 / r3: DATA) */   /* n215 PROGEXEC (ngf_c5.c) */   /* ngf_c5.c (--ngf-c5-frame) */
 static volatile u64 g_ns_rf[8], g_ns_rf_cyc;   /* C4a-3 submit resolution: refs, resolved, dump record gone, ref ring lapped, unwritten dword, unreadable payload, words differ from record-time memory, same */
 static void ngf_rf_resolve(NgfDraw *d) {
@@ -87,11 +88,12 @@ static void ngf_on_submit(u32 count, void **dcb, u32 *dsz, void **ccb, u32 *csz)
         nc_compare_dcb(dcb[k], dsz[k], L);   /* dev parity only */
         if (g_ngf_desc) nc_xc_push((u64)dcb[k], L);   /* C4b dev: this dcb's per-draw descriptor sets, for E6's turn */
 #endif
+        g_n325_ck = (u64)dcb[k]; g_n325_sk = (u32)(g_w50_nsubc << 8) | (k & 255u);   /* n325 UIORD (diagnostic): the chunk and the submit call / index the next records come from */
         if (L && g_ngf_c5_frame) ngf_c5_submit(L->d, L->n);   /* C5: the execution records in submission order */
         W50_SP(5);
         if (g_ngf_sync_log) s2_submit((u64)dcb[k]);   /* w46 S2 (dev): sync records of this chunk get their submission serial */
         if (g_ngf_s4) s4_submit((u64)dcb[k]);   /* w46 M11 (dev) */
-        if (g_w50_el && g_ngf_s4) { u32 ser_ = s4_chunk_ser((u64)dcb[k]); if (ser_) w50_el_note(ser_); }   /* w50 EARLYLBL: a split point after this chunk's records */
+        if (g_w50_el && g_ngf_s4) { u32 ser_ = s4_chunk_ser((u64)dcb[k]); if (ser_ && (!PF_LBL() || pf_lbl_take((u64)dcb[k]))) w50_el_note(ser_); }   /* w50 EARLYLBL: a split point after this chunk's records */
         u32 L_n_ = L ? L->n : 0;
         if (L) ngf_list_free(L);
         W50_SP(6);

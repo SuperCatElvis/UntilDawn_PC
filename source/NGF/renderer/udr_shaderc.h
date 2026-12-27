@@ -59,6 +59,7 @@ typedef struct {
     /* R1-b: typed stage inputs (G2SIn ty_*); ty = 1: rsrc1 / rsrc2 / ps_input_* are not used */
     int ty; udr_u32 ty_nvgpr, ty_vcc, ty_nuser, ty_interp; unsigned char ty_in_loc[32], ty_in_fl[32];
     udr_u32 ty_cs_lds_dw, ty_cs_tidig, ty_cs_tgid, ty_cs_tgsize;   /* C5: typed compute inputs (G2SIn ty_cs_*) */
+    unsigned ps_cb_slots;   /* n635: gcn2spv G2SIn.ps_cb_slots */
     unsigned char ps_mrt_int[8];   /* w60_204 (--ngf-mrt-int): G2SIn ps_mrt_int */
     /* w60_214 native geometry stage (G2SIn gsn_*): 1 ES -> VS, 2 GS -> geometry shader; user data at tess_binding */
     int gsn_mode; udr_u32 gsn_nloc, gsn_vpp, gsn_maxv, gsn_ncomp, gsn_oprim, gsn_ninst, gsn_nparam; unsigned short gsn_map[4 + 4 * 32];

@@ -393,7 +393,7 @@ static void w47_gd_setup(void) {
     if (!g_w47_gd) return;
     if (!g_w47_full) { g_w47_gd = 0; return; }
     u32 id = c5_new_id(); u8 *m = id ? (u8 *)malloc(C5_PERMR) : 0;
-    if (m) { UdrBufferCreate bc = {id, UDR_BUF_STORAGE | UDR_BUF_TRANSFER, C5_PERMR}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &bc, sizeof bc); }
+    if (m) { UdrBufferCreate bc = {id, UDR_BUF_STORAGE | UDR_BUF_TRANSFER | (g_n295_lv ? UDR_BUF_SYSPREF : 0), C5_PERMR}; c5_emit_rec(UDR_OP_BUFFER_CREATE, &bc, sizeof bc); }   /* n297: low-VRAM profile -> the G-DIFF shadow in system memory */
     if (!m || !udr_set_gdiff(g_nr_vk, g_c5_ring, id, C5_PERMR, (u32)NM_WBP_N)) {
         say("  w47 G-DIFF (--ngf-mem-gdiff): NOT ACTIVE - "); say(!id ? "no resource id" : !m ? "no memory for the mirror" : "renderer refused (host ring already made?)"); say("; write-back as without the option\n");
         if (m) free(m); g_w47_gd = 0; return; }

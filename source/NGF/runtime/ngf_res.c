@@ -224,7 +224,7 @@ static WINAPI u32 nr_thread(void *arg) {
         if (got) {
             u64 t0 = plat_ticks();
             if (g_nr_prehook) g_nr_prehook();
-            w50_ev(11, g_nr_x.n, 0); u64 e = udr_execute(g_nr_vk, g_nr_x.p, g_nr_x.n); w50_ev(12, 0, 0); since += g_nr_x.n; g_nr_x.n = 0; g_nr_flushes++;
+            if (!udr_ev) udr_ev = w50_ev;   /* n409 PERF (measurement only) */ udr_dz = (g_ngf_c5_probeps == 0x7fa || N420_DZ() /* n468 / n420 */) ? 1 : g_ngf_c5_probeps == 0x7fb ? 2 : 0;   /* n411 PERF */ w50_ev(11, g_nr_x.n, 0); u64 e = udr_execute(g_nr_vk, g_nr_x.p, g_nr_x.n); w50_ev(12, 0, 0); since += g_nr_x.n; g_nr_x.n = 0; g_nr_flushes++;
             if (e != errs_seen) { g_nr_back_errs += e - errs_seen; if (logged++ < 20) { say("    [ngf-res] backend error: "); say(udr_last_error(g_nr_vk)); say("\n"); } errs_seen = e; }
             __atomic_add_fetch(&g_nr_t_back, plat_ticks() - t0, __ATOMIC_RELAXED);
         }
@@ -287,7 +287,9 @@ static void nr_st_publish(void) {   /* w60_264: the staged pass into the stream 
     __atomic_store_n(&g_nr_st_tid, 0, __ATOMIC_RELEASE);
 }
 #include "ngf_life.c"   /* w46_m9_22 --ngf-life (dev, default OFF; class C, measurement only): image lifecycle verdicts at the IR emit point */
+static volatile u32 g_r3_iwn; static void r3_iw_note(u32 op, const void *fixed);   /* n602 (test only): writes to a place whose upload was left out */
 static void nr_emit(u32 op, const void *fixed, u32 fb, const void *var, u64 vb) {
+    if (g_r3_iwn) r3_iw_note(op, fixed);
     u64 total = 8 + fb + ((vb + 3) & ~3ull);
     if (g_w50_tl_b) __atomic_add_fetch(&g_w50_irb[op & 63], total, __ATOMIC_RELAXED);   /* w50 TIMELINE (dev) */
     if (g_w50_tl_b) __atomic_add_fetch(&g_w50_irb[op & 63], total, __ATOMIC_RELAXED);   /* w50 TIMELINE (dev) */
@@ -723,6 +725,7 @@ static int ngf_res_try_lookup(u64 base, u32 *fmt, u32 *w, u32 *h) {
 /* N105 (dev): for a hit whose first-found surface has another format - the live surfaces indexed at this exact address:
    how many, does one match the descriptor's format + size (2) / size only (1) / none (0), and the family of the first one.
    Try-lock like ngf_res_try_lookup: -1 = busy. Data only. */
+/* REGRESSION GUARD OLD: black textures / old picture for a frame. Cause: texture bound with levels it never received. Not fixed. Check lodge_cut before changing this (guards.py). */
 static int ngf_res_alias_probe(u64 base, u32 fmt, u32 w, u32 h, u32 *nalias, u32 *fam0) {
     if (!g_nr_mh || !g_nr_t) return 0;
     if (__atomic_exchange_n(&g_nr_lk, 1, __ATOMIC_ACQUIRE)) return -1;
@@ -788,6 +791,7 @@ static int nr_own_resync(u64 base);
    copy has already reached game memory (15155 such uploads against 2462 deliveries in menu run qa7ss3). With the bit set a copy whose source lies in the memory of a registered
    surface (live, or the previous range of a moved / destroyed one) never uploads into a level that has texels. Reads: the copy call's own arguments and NGF's registry. */
 static u64 g_nr_own_mv[4];   /* copies with a surface-memory source, resident levels kept (not uploaded from the source), levels without texels still uploaded from such a source, staging-source copies into resident levels */
+/* REGRESSION GUARD OLD: black textures / old picture for a frame. Cause: texture bound with levels it never received. Not fixed. Check lodge_cut before changing this (guards.py). */
 static int ngf_res_img_bind(const UdrTexDesc *d, NgfImgBind *o) {
     if (!g_nr_mh || !g_nr_t) return 0;
     int own_retry = 0;
@@ -942,6 +946,7 @@ static u32 nr_finest(u64 s) {
     u64 sd = *(const u64 *)(s + 0x70); if (!sd || (sd & 7) || !mem_ok(sd, 0x20)) return 0;
     return (*(const u32 *)(sd + 0x14) >> 24) & 0xF;
 }
+/* REGRESSION GUARD OLD: black textures / old picture for a frame. Cause: texture bound with levels it never received. Not fixed. Check lodge_cut before changing this (guards.py). */
 static u32 nr_want_first(const NrImg *img, const UdrTexDesc *d) {
     if (img->fam != NR_F_ASSET || d->is3d) return 0;
     u32 f = nr_finest(img->surf);
@@ -1025,12 +1030,56 @@ static void nr_lh_put(u64 k, u64 h) {   /* under nr_lock */
     if (!g_nr_lh) return; u32 i = (u32)((k * 0x9E3779B97F4A7C15ull) >> 46) & (NR_LH_N - 1);
     for (u32 n = 0; n < 32; n++, i = (i + 1) & (NR_LH_N - 1)) if (!g_nr_lh[i].key || g_nr_lh[i].key == k) { g_nr_lh[i].key = k; g_nr_lh[i].h = h; return; }
     g_nr_lh[i].key = k; g_nr_lh[i].h = h; g_nr_lh_ovw++; }
+/* REGRESSION GUARD D11: Chapter 9 door green and posterised. Cause: reflection cube read before its data arrived. Fixed: n339. Check ep9 before changing this (guards.py). */
 static int nr_lh_get(u64 k, u64 *h) {   /* under nr_lock */
     if (!g_nr_lh) return 0; u32 i = (u32)((k * 0x9E3779B97F4A7C15ull) >> 46) & (NR_LH_N - 1);
     for (u32 n = 0; n < 32; n++, i = (i + 1) & (NR_LH_N - 1)) { if (g_nr_lh[i].key == k) { *h = g_nr_lh[i].h; return 1; } if (!g_nr_lh[i].key) return 0; }
     return 0; }
+/* n339 LATE TEXELS (dev candidate, 23 Dec; evidence n338 q25r_ep9 / q25h_ep9 = defect D11). A streamed texture is uploaded from its own
+   pool memory when it is first registered. For the Chapter 9 reflection cube (512x512 BC3 at 0x103361a000) that happens at flip 2589,
+   when the memory still holds bytes that are not the texture's; no texel copy into it is ever seen by the registry; minutes later game
+   memory holds the real picture in all six faces - and the image is never read again (5-6 faces of noise are reflected: the teal door).
+   Rule: a level uploaded from its own memory is WATCHED when that memory was the destination of a GPU copy within the last second or the
+   image is a cube map; a sampled signature of the level's memory (16 x 4 KB) is taken
+   again every few flips; when it has changed and then stood still for one more check, the level is uploaded again from memory. A watch
+   ends after 900 flips without a change. Game bytes only, nothing is skipped or replaced; cost: about 2 MB of memory read per flip. */
+static volatile u64 g_n363_smp, g_n363_smpmax;
+enum { N339_N = 1 << 17, N339_OLD = 512, N339_H = 1 << 15 };   /* n494 */   /* n493: 4,096 watched levels with the page store switches (512 before); a level that still finds no place is in the ledger */
+static u64 vmap_sig(u64 a, u64 n), vmap_sig_vh(u64 a, u64 n); static void vmap_sig_cmp(int same, u64 h0, u64 h1), vmap_sig_report(void);   /* ngf_vmap.c */
+#define N339_ALL() (g_ngf_c5_probeps == 0x8e7 || g_ngf_c5_probeps == 0x8e8 || g_ngf_c5_probeps == 0x8ec)
+#define N339_CAP (((g_ngf_c5_probeps == 0x8d4 || g_ngf_c5_probeps == 0x8d5 || (g_ngf_c5_probeps >= 0x8e0 && g_ngf_c5_probeps <= 0x8e5) || g_ngf_c5_probeps == 0x8e9 || g_ngf_c5_probeps == 0x8ec || (g_ngf_c5_probeps == 0x8ea || g_ngf_c5_probeps == 0x8ed) || g_ngf_c5_probeps == 0x8eb) || N339_ALL()) ? N339_N : N339_OLD)
+static u32 g_n339_top;   /* entries ever used (bounds the searches) */
+typedef struct { u64 s, sig, pend, vh; u32 lv, f0, fc, why, hits, nx; } N339W; static N339W g_n339_w[N339_N]; static u32 g_n339_cur; static volatile u32 g_n339_lk, g_n339_scan; static volatile u64 g_n339_c[8];
+static int n312_stale(u64 src, u64 n, u64 t);   /* below */
+/* REGRESSION GUARD UI3: stale letters in prompts. Cause: glyph sheet above the re-read limit (1 MB). Fixed: w60_178. Check ep6 before changing this (guards.py). */
+/* REGRESSION GUARD D11: Chapter 9 door green and posterised. Cause: reflection cube read before its data arrived. Fixed: n339. Check ep9 before changing this (guards.py). */
+static u64 n339_sig(u64 a, u64 n) { u64 vs_ = vmap_sig(a, n); if (vs_) return vs_;   /* n493 */ u64 h = 1469598103934665603ull; if (n <= 65536) { const u8 *p = (const u8 *)a; for (u64 k = 0; k + 4 <= n; k += 8) h = (h ^ *(const u32 *)(p + k)) * 1099511628211ull; return h | 1; }
+    for (u32 c = 0; c < 16; c++) { const u32 *p = (const u32 *)((a + (n - 4096) / 15 * c) & ~3ull); for (u32 k = 0; k < 1024; k++) h = (h ^ p[k]) * 1099511628211ull; } return h | 1; }
+/* REGRESSION GUARD D11: Chapter 9 door green and posterised. Cause: reflection cube read before its data arrived. Fixed: n339. Check ep9 before changing this (guards.py). */
+static void n339_lock(void) { while (__atomic_exchange_n(&g_n339_lk, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause(); }
+/* REGRESSION GUARD D11: Chapter 9 door green and posterised. Cause: reflection cube read before its data arrived. Fixed: n339. Check ep9 before changing this (guards.py). */
+static u32 g_n339_hd[N339_H], g_n339_fr; static u64 g_n339_un[4];   /* hash heads (index + 1), free list; unwatched-class levels: 0 watched, 1 changed (distinct events), 2 bytes, 3 uploaded again */
+static u32 n339_hs(u64 s, u32 lv) { return (u32)(((s + lv * 0x9E3779B9ull) * 0x9E3779B97F4A7C15ull) >> 40) & (N339_H - 1); }
+static u32 n339_get(u64 s, u32 lv) { for (u32 i = g_n339_hd[n339_hs(s, lv)]; i; i = g_n339_w[i - 1].nx) if (g_n339_w[i - 1].s == s && g_n339_w[i - 1].lv == lv) return i - 1; return ~0u; }
+static void n339_del(u32 k) { N339W *e = &g_n339_w[k]; if (!e->s) return; u32 *p = &g_n339_hd[n339_hs(e->s, e->lv)]; while (*p && *p != k + 1) p = &g_n339_w[*p - 1].nx; if (*p) *p = e->nx; e->s = 0; e->nx = g_n339_fr; g_n339_fr = k + 1; }
+static u32 n339_new(u32 cap) { u32 k = ~0u; if (g_n339_fr) { k = g_n339_fr - 1; g_n339_fr = g_n339_w[k].nx; } else if (g_n339_top < cap) k = g_n339_top++; return k; }
+static void n339_put(u32 k, u64 s, u32 lv) { N339W *e = &g_n339_w[k]; u32 *h = &g_n339_hd[n339_hs(s, lv)]; e->s = s; e->lv = lv; e->nx = *h; *h = k + 1; }
+static void n339_unlock(void) { __atomic_store_n(&g_n339_lk, 0, __ATOMIC_RELEASE); }
+/* REGRESSION GUARD UI3: stale letters in prompts. Cause: glyph sheet above the re-read limit (1 MB). Fixed: w60_178. Check ep6 before changing this (guards.py). */
+static void n339_watch(u64 s, u32 lv, u64 a, u64 n, const UdrTexDesc *d) {   /* at an upload of level lv from its own memory [a, a+n) */
+    if (n > 65536 && N339_CAP == N339_OLD) { __atomic_add_fetch(&g_n363_smp, 1, __ATOMIC_RELAXED); if (n > g_n363_smpmax) g_n363_smpmax = n; }   /* n363 limits ledger: compared by samples only */
+    if (n < 4096 || !mem_ok(a, n)) return; u64 sig = n339_sig(a, n), vh = vmap_sig_vh(a, n); u32 fl = (u32)g_nr_flips, slot = ~0u, old = ~0u, cap = N339_CAP;
+    n339_lock();
+    { u32 k = n339_get(s, lv); if (k != ~0u) { N339W *e = &g_n339_w[k]; e->sig = sig; e->vh = vh; e->pend = 0; if (__atomic_load_n(&g_n339_scan, __ATOMIC_RELAXED)) e->fc = fl; n339_unlock(); return; } }
+    u32 why = (n312_stale(a, n, __builtin_ia32_rdtsc()) ? 2u : 0u) | (d->img_type == UDR_IMG_CUBE ? 4u : 0u);   /* (the GPU-written-range test needs the C5 lock: not taken here) */
+    if (!why) { g_n339_c[1]++; if (!N339_ALL()) { n339_unlock(); return; } why = 8; g_n339_un[0]++; }
+    slot = n339_new(cap);
+    if (slot == ~0u) { for (u32 k = 0; k < g_n339_top; k++) if (g_n339_w[k].s && (old == ~0u || g_n339_w[k].fc < g_n339_w[old].fc)) old = k; if (old != ~0u) { n339_del(old); slot = n339_new(cap); } g_n339_c[2]++; }
+    if (slot != ~0u) { N339W *e = &g_n339_w[slot]; n339_put(slot, s, lv); e->sig = sig; e->vh = vh; e->pend = 0; e->f0 = e->fc = fl; e->why = why; e->hits = 0; g_n339_c[0]++; }
+    n339_unlock(); }
 static void nr_upload_from(u64 s, u32 i, u64 srcp, const UdrTexDesc *d, const UdrMipLevel *L, u32 wi, int kind) {
     u64 sz = L[i].size, out = nr_level_bytes(d, L, i);
+    if (srcp == d->base + L[i].offset) n339_watch(s, i, srcp, sz, d);   /* n339 LATE TEXELS */
     if (g_ngf_stale) w46_stl_res(srcp, sz, (u32)kind, d->w, d->h, d->fmt);   /* w46_m9_4d HOOK (one line, --ngf-stale, dev, OFF; measurement only) */
     u64 srch = g_nr_lh ? nr_hash64((const u8 *)srcp, sz) : 0;   /* w60_185 */
     u8 *tmp = (u8 *)malloc((size_t)(out ? out : 1));
@@ -1222,6 +1271,7 @@ static void nr_flush_tbq(void) {   /* --ngf-res-tbsync: re-read the queued re-ba
         if (!n) break;
     }
 }
+/* REGRESSION GUARD OLD: black textures / old picture for a frame. Cause: texture bound with levels it never received. Not fixed. Check lodge_cut before changing this (guards.py). */
 static void nr_flush_pull(void) {   /* w46_m9_19 --ngf-res-pull: grow the queued streamed images to the level their bindings allow and read the levels without texels from the surface's memory */
     if (!g_nr_pull) return;
     g_nr_pl_tick++; if (!__atomic_load_n(&g_nr_npullq, __ATOMIC_RELAXED)) return;
@@ -1343,8 +1393,17 @@ static int nr_src_is_surface(u64 src) {   /* under nr_lock */
     u32 n = g_nr_ret_n < 8192 ? g_nr_ret_n : 8192;
     for (u32 k = 0; k < n; k++) { const NrRet *r = &g_nr_ret[k]; if (r->size && src >= r->key && src < r->key + r->size) return 1; }
     return 0; }
+/* n312 FLASH FIX (dev candidate, 23 Dec). The engine moves a streamed texture inside its pool as a round trip: copy 1 pool -> staging,
+   copy 2 staging -> pool (both GPU copies issued through this function within microseconds). At copy 2 the staging bytes in GAME MEMORY
+   are still those of the PREVIOUS round trip (copy 1 has not executed / been written back), so hashing or uploading from them shows a
+   foreign texture for one frame (the single-frame "paper card" flashes). Copies whose destination is not a surface (= staging) are
+   remembered; a later copy whose SOURCE overlaps such a destination within N312_TICKS is a move: a resident level keeps its texels. */
+typedef struct { u64 dst, n, t; } N312Cp; static N312Cp g_n312_cp[64]; static volatile u32 g_n312_i; static volatile u32 g_n312_n[3];
+enum { N312_SLOTS = 64 }; static const u64 N312_TICKS = 3000000000ull;   /* about 1 s of TSC */
+static void n312_note(u64 dst, u64 n, u64 t) { u32 i = __atomic_fetch_add(&g_n312_i, 1, __ATOMIC_RELAXED) & (N312_SLOTS - 1); g_n312_cp[i].t = 0; g_n312_cp[i].dst = dst; g_n312_cp[i].n = n; g_n312_cp[i].t = t; }
+static int n312_stale(u64 src, u64 n, u64 t) { for (u32 i = 0; i < N312_SLOTS; i++) { const N312Cp *c = &g_n312_cp[i]; if (c->t && t - c->t < N312_TICKS && src < c->dst + c->n && c->dst < src + n) return 1; } return 0; }
 static void nr_on_copy(u64 dst, u64 src, u32 bytes) {
-    g_nr_cp_n++; g_nr_cp_bytes += bytes;
+    g_nr_cp_n++; g_nr_cp_bytes += bytes; u64 n312_t = __builtin_ia32_rdtsc();
     nr_flush_resized();
     int how = 0;
     nr_lock(); NrImg *img = nr_by_mem(dst, &how); u64 s = img ? img->surf : 0; nr_unlock();
@@ -1354,7 +1413,7 @@ static void nr_on_copy(u64 dst, u64 src, u32 bytes) {
         for (u32 k = 0; k < n && !cls; k++) { const NrRet *r = &g_nr_ret[k]; if (r->key == dst) cls = r->why == 1 ? 1 : 3; }
         for (u32 k = 0; k < n && !cls; k++) { const NrRet *r = &g_nr_ret[k]; if (dst > r->key && dst < r->key + r->size) cls = r->why == 1 ? 2 : 4; }
         if (!cls) nr_uc_note(dst, bytes);   /* under the registry lock (the miss sampler reads the sets under it too) */
-        nr_unlock(); g_nr_cp_unres_cls[cls]++; return;
+        nr_unlock(); g_nr_cp_unres_cls[cls]++; n312_note(dst, bytes, n312_t); return;   /* n312: not a surface = a staging destination */
     }
     g_nr_cp_how[how]++;
     nr_lock(); int isui = nr_find(s) && nr_find(s)->fam == NR_F_UI; nr_unlock(); if (isui) { g_nr_cp_noimg++; return; }   /* a Scaleform plane entry, not a surface object */
@@ -1375,6 +1434,7 @@ static void nr_on_copy(u64 dst, u64 src, u32 bytes) {
     UdrMipLevel L[16]; u32 nl = d.nlev > 16 ? 16 : d.nlev; if (nl > nlimg) nl = nlimg;
     udr_mip_chain(d.tile_mode, d.bpe, (int)d.bc, d.w, d.h, d.bc ? (d.pitch + 3) / 4 : d.pitch, d.depth_or_layers, d.is3d, (int)d.pow2pad, nl, L);
     u64 de = dst + bytes;
+    int n312_stg = n312_stale(src, bytes, n312_t);   /* n312: the source was just the destination of another GPU copy - its bytes in game memory are not current */
     int mv = 0; if (g_nr_own & 2) { nr_lock(); mv = nr_src_is_surface(src); nr_unlock(); if (mv) g_nr_own_mv[0]++; }   /* w46_m9_39 R43 part 2 */
     if (g_nr_lvlfix && wfirst) { UdrMipLevel F[16]; u32 fn = d.nlev > 16 ? 16 : d.nlev;   /* w46_m9_12: count only */
         udr_mip_chain(d.tile_mode, d.bpe, (int)d.bc, d.w, d.h, d.bc ? (d.pitch + 3) / 4 : d.pitch, d.depth_or_layers, d.is3d, (int)d.pow2pad, fn, F);
@@ -1385,6 +1445,9 @@ static void nr_on_copy(u64 dst, u64 src, u32 bytes) {
         if (le <= dst || la >= de) continue;
         if (mask & (1u << i)) {   /* already resident: a move of old mips, or (w60_185 --ngf-res-cpcheck) new texels for a level uploaded too early */
             if (mv) { g_nr_own_mv[1]++; g_nr_cp_skip++; continue; }   /* w46_m9_39: a move - the image keeps its texels */
+            if (n312_stg) {   /* n312: a move through staging - the resident level keeps its texels */
+                u32 q_ = __atomic_add_fetch(&g_n312_n[0], 1, __ATOMIC_RELAXED); if (q_ <= 12) { say("  n312 resident level kept (move through staging; staging bytes in game memory not current): dst "); say_hex(dst); say(" src "); say_hex(src); say(" level "); say_dec(i); say("\n"); }
+                g_nr_cp_skip++; continue; }
             if (g_nr_own & 2) g_nr_own_mv[3]++;
             if (g_nr_lh && la >= dst && le <= de && mem_ok(src + (la - dst), L[i].size)) {
                 u64 hh = nr_hash64((const u8 *)(src + (la - dst)), L[i].size), old = 0; int have;
@@ -1395,6 +1458,7 @@ static void nr_on_copy(u64 dst, u64 src, u32 bytes) {
             g_nr_cp_skip++; continue; }
         if (mv) g_nr_own_mv[2]++;
         if (la >= dst && le <= de) {   /* whole level in this chunk: upload it from the staging bytes */
+            if (n312_stg) { u32 q_ = __atomic_add_fetch(&g_n312_n[1], 1, __ATOMIC_RELAXED); if (q_ <= 12) { say("  n312 (count only) NEW level uploaded from staging bytes that are not current: dst "); say_hex(dst); say(" level "); say_dec(i); say("\n"); } }
             if (!mem_ok(src + (la - dst), L[i].size)) { g_nr_unreadable++; continue; }
             nr_upload_from(s, i, src + (la - dst), &d, L, wi, 2);
             g_nr_cp_up++;
@@ -1518,11 +1582,33 @@ static void nr_csv(void) {
     say(","); say_dec((i64)(g_nr_snap_ok ? g_nr_stat.live_image_bytes >> 20 : 0)); say(","); say_dec((i64)nr_ms(g_nr_t_cpu)); say(","); say_dec((i64)nr_ms(g_nr_t_back)); say(","); say_dec((i64)nr_ms(g_nr_t_frame_max)); say("\n");
     __atomic_store_n(&g_nr_snap_ok, 0, __ATOMIC_RELEASE); __atomic_store_n(&g_nr_snap_req, 1, __ATOMIC_RELEASE);   /* the executor takes the backend statistics for the next line */
 }
+/* REGRESSION GUARD UI3: stale letters in prompts. Cause: glyph sheet above the re-read limit (1 MB). Fixed: w60_178. Check ep6 before changing this (guards.py). */
+static void n339_flip(void) {   /* n339 LATE TEXELS: flip thread, 32 watched levels per flip */
+    u32 fl = (u32)g_nr_flips;
+    u32 top = __atomic_load_n(&g_n339_top, __ATOMIC_RELAXED); if (!top) return;
+    for (u32 q = 0, nq = top / 16 > 32 ? (top / 16 > 512 ? 512 : top / 16) : 32; q < nq && q < top; q++) { u32 k = g_n339_cur % top; g_n339_cur = (k + 1) % top;   /* every level once in 16 flips at most, as before */
+        n339_lock(); N339W w = g_n339_w[k]; n339_unlock(); if (!w.s) continue;
+        if (fl - w.fc > 900 && N339_CAP == N339_OLD) {   /* n493: with the page store switches a watch lasts as long as the image */ n339_lock(); if (g_n339_w[k].s == w.s && g_n339_w[k].lv == w.lv) n339_del(k); n339_unlock(); g_n339_c[w.hits ? 4 : 5]++; continue; }
+        nr_lock(); NrImg *img = nr_find(w.s); int ok = img && img->way[img->cur].id && (img->way[img->cur].mask >> w.lv & 1); UdrTexDesc d; u32 wi = 0; u64 base = 0; h_memset(&d, 0, sizeof d);
+        if (ok) { d = img->d; wi = img->cur; base = img->way[wi].base; } nr_unlock();
+        if (!ok) { n339_lock(); if (g_n339_w[k].s == w.s && g_n339_w[k].lv == w.lv) n339_del(k); n339_unlock(); g_n339_c[6]++; continue; }
+        d.base = base; UdrMipLevel L[16]; u32 nl = d.nlev > 16 ? 16 : d.nlev; if (!nl) nl = 1; if (w.lv >= nl) continue;
+        udr_mip_chain(d.tile_mode, d.bpe, (int)d.bc, d.w, d.h, d.bc ? (d.pitch + 3) / 4 : d.pitch, d.depth_or_layers, d.is3d, (int)d.pow2pad, nl, L);
+        u64 a = base + L[w.lv].offset, n = L[w.lv].size; if (n < 4096 || !mem_ok(a, n)) continue;
+        u64 sg = n339_sig(a, n); if (!w.pend && !(q & 15)) vmap_sig_cmp(sg == w.sig, w.vh, vmap_sig_vh(a, n)); if (sg == w.sig) { if (w.pend) { n339_lock(); g_n339_w[k].pend = 0; n339_unlock(); } continue; }
+        if (sg != w.pend) { n339_lock(); if (g_n339_w[k].s == w.s && g_n339_w[k].lv == w.lv) g_n339_w[k].pend = sg; n339_unlock(); continue; }   /* changed: wait until it stands still for one more check */
+        if (w.why == 8) { g_n339_un[1]++; g_n339_un[2] += n; if (g_n339_un[1] <= 40) { say("  n494 UNWATCHED TEXTURE CHANGED: surface "); say_hex(w.s); say(" base "); say_hex(base); say(" "); say_dec(d.w); say("x"); say_dec(d.h); say(" fmt "); say_dec(d.fmt); say(" level "); say_dec(w.lv); say(" bytes "); say_dec((i64)n); say(" flips after its upload "); say_dec(fl - w.f0); say(" flip "); say_dec(fl); say("\n"); }
+            if (g_ngf_c5_probeps == 0x8e8) { n339_lock(); if (g_n339_w[k].s == w.s && g_n339_w[k].lv == w.lv) { g_n339_w[k].sig = sg; g_n339_w[k].pend = 0; } n339_unlock(); continue; } g_n339_un[3]++; }
+        __atomic_store_n(&g_n339_scan, 1, __ATOMIC_RELEASE); nr_upload_from(w.s, w.lv, a, &d, L, wi, 2); __atomic_store_n(&g_n339_scan, 0, __ATOMIC_RELEASE);
+        n339_lock(); if (g_n339_w[k].s == w.s && g_n339_w[k].lv == w.lv) g_n339_w[k].hits++; n339_unlock();
+        { u64 c_ = ++g_n339_c[3]; if (c_ <= 60) { say("  n339 LATE TEXELS: surface "); say_hex(w.s); say(" base "); say_hex(base); say(" "); say_dec(d.w); say("x"); say_dec(d.h); say(" fmt "); say_dec(d.fmt); say(d.img_type == UDR_IMG_CUBE ? " cube" : d.is3d ? " volume" : " 2D");
+            say(" level "); say_dec(w.lv); say(" ("); say_dec((i64)n); say(" bytes) read again "); say_dec(fl - w.f0); say(" flips after its upload (flip "); say_dec(fl); say("); at the upload: recent copy destination "); say_dec((w.why >> 1) & 1); say(", cube "); say_dec((w.why >> 2) & 1); say("\n"); } } }
+}
 static void ngf_res_flip(void) {
     if (!g_nr_on) return;
     u64 t0 = plat_ticks();
     g_nr_flips++;
-    nr_flush_resized(); nr_create_pending(); nr_flush_recheck();
+    nr_flush_resized(); nr_create_pending(); nr_flush_recheck(); n339_flip();
     u64 list[NR_PEND]; u32 n;
     nr_lock(); n = g_nr_ndyn; mem_copy(list, g_nr_dyn, (u64)n * 8); g_nr_ndyn = 0; nr_unlock();
     for (u32 k = 0; k < n; k++) {   /* re-based (dynamic) images: upload the levels whose source bytes changed */
@@ -1646,6 +1732,9 @@ static void ngf_res_report(void) {
     if (g_nr_rck) { say("\n    w46 RECHECK (--ngf-res-recheck N, dev, w46_m9_36, R41): ACTIVE - MB per flip "); say_dec((i64)g_nr_rck); say(", flips "); say_dec((i64)g_nr_rc_n[0]); say(", image checks "); say_dec((i64)g_nr_rc_n[1]);
         say(", level checks "); say_dec((i64)g_nr_rc_n[2]); say(", levels uploaded again (bytes differ from the last upload) "); say_dec((i64)g_nr_rc_n[3]); say(" (0 = NOT exercised) in image checks "); say_dec((i64)g_nr_rc_n[4]);
         say(", no last-upload record "); say_dec((i64)g_nr_rc_n[5]); say(", unreadable "); say_dec((i64)g_nr_rc_n[6]); say(", MB hashed "); say_dec((i64)(g_nr_rc_n[7] >> 20)); say("\n    "); }
+    vmap_sig_report(); if (N339_ALL()) { say("\n    n494 TEXTURES outside the old watch classes: levels watched "); say_dec((i64)g_n339_un[0]); say(", changed after their upload "); say_dec((i64)g_n339_un[1]); say(" times ("); say_dec((i64)(g_n339_un[2] >> 20)); say(" MB), uploaded again "); say_dec((i64)g_n339_un[3]); say("; list peak "); say_dec((i64)g_n339_top); }
+    say("\n    n339 LATE TEXELS: levels watched "); say_dec((i64)g_n339_c[0]); say(" (uploads from own memory with no reason to watch "); say_dec((i64)g_n339_c[1]); say(", list full: oldest replaced "); say_dec((i64)g_n339_c[2]); say("), levels read again after their texels changed "); say_dec((i64)g_n339_c[3]);
+    say(", watches ended after 900 quiet flips: with a re-read "); say_dec((i64)g_n339_c[4]); say(" / without "); say_dec((i64)g_n339_c[5]); say(", image gone "); say_dec((i64)g_n339_c[6]); say("\n    ");
     if (g_nr_lh) { say("; --ngf-res-cpcheck:resident levels re-uploaded (bytes differ from the last upload) "); say_dec((i64)g_nr_cp_reup); say(", same bytes (moves) "); say_dec((i64)g_nr_cp_samec); say(", partial chunks into resident levels (not checked) "); say_dec((i64)g_nr_cp_respart); say(", hash table overwrites "); say_dec((i64)g_nr_lh_ovw); }
     say("\n      SetBase (0x9cea50): calls "); say_dec((i64)g_nr_sb_calls); say(", base changed "); say_dec((i64)g_nr_sb_changes); say(" (on streamed assets, image kept: "); say_dec((i64)g_nr_sb_asset); say("; on pool surfaces: "); say_dec((i64)g_nr_sb_pool);
     say("\n      SetBase diagnostics: surfaces whose base changed "); say_dec((i64)g_nr_sb_surfs); say("; changes by usage ([+8] bits 3-6: 0 / 1 / 2 / other) "); say_dec((i64)g_nr_sb_use[0]); say(" / "); say_dec((i64)g_nr_sb_use[1]); say(" / "); say_dec((i64)g_nr_sb_use[2]); say(" / "); say_dec((i64)g_nr_sb_use[3]);
@@ -1663,7 +1752,9 @@ static void ngf_res_report(void) {
     say("\n      backend: ");
     if (g_nr_snap_ok) { say("records "); say_dec((i64)g_nr_stat.records); say(", live images "); say_dec((i64)g_nr_stat.live_images); say(" ("); say_dec((i64)(g_nr_stat.live_image_bytes >> 20)); say(" MB), device blocks "); say_dec((i64)(g_nr_stat.pool_bytes >> 20));
         say(" MB, staging "); say_dec((i64)(g_nr_stat.stage_bytes >> 20)); say(" MB, uploaded "); say_dec((i64)(g_nr_stat.uploads_bytes >> 20)); say(" MB, destroyed "); say_dec((i64)g_nr_stat.destroyed); say(", errors "); say_dec((i64)g_nr_stat.errors);
-        if (g_nr_stat.gpu_ts) { say(", GPU time "); say_dec((i64)(g_nr_stat.gpu_ns / 1000000)); say(" ms in "); say_dec((i64)g_nr_stat.gpu_cbs); say(" command buffers (longest "); say_dec((i64)(g_nr_stat.gpu_ns_max / 1000)); say(" us; timestamps)"); } else say(", GPU time: no timestamps on this queue"); }
+        if (g_nr_stat.gpu_ts) { say(", GPU time "); say_dec((i64)(g_nr_stat.gpu_ns / 1000000)); say(" ms in "); say_dec((i64)g_nr_stat.gpu_cbs); say(" command buffers (longest "); say_dec((i64)(g_nr_stat.gpu_ns_max / 1000)); say(" us; timestamps)"); } else say(", GPU time: no timestamps on this queue"); 
+        say("\n      n295 MEMFALL: "); say(g_nr_stat.mf_on ? "on" : "OFF"); say(", resources placed in system memory after device-local memory refused them "); say_dec((i64)g_nr_stat.mf_n); say(" ("); say_dec((i64)(g_nr_stat.mf_bytes >> 20)); say(" MB; images "); say_dec((i64)g_nr_stat.mf_img);
+        say("), refused by every memory type "); say_dec((i64)g_nr_stat.mf_fail); say(", system-memory-preferred buffers "); say_dec((i64)g_nr_stat.mf_sysp_n); say(" ("); say_dec((i64)(g_nr_stat.mf_sysp_bytes >> 20)); say(" MB)"); }
     else say("(statistics not available)");
     if (g_nr_snap_ok && g_nr_pwin_on) { say("\n      P3 present window (--ngf-present-win, dev): asked "); say_dec((i64)g_nr_stat.pr_calls); say(", shown "); say_dec((i64)g_nr_stat.pr_shown); say(" (without a CPU wait "); say_dec((i64)g_nr_stat.pr_async);   /* w46 P3 */
         say("), skipped minimised "); say_dec((i64)g_nr_stat.pr_skip_min); say(", acquire timeouts "); say_dec((i64)g_nr_stat.pr_skip_acq); say(", OUT_OF_DATE "); say_dec((i64)g_nr_stat.pr_ood); say(", SUBOPTIMAL "); say_dec((i64)g_nr_stat.pr_subopt);

@@ -37,7 +37,7 @@ static void s_hex(Str *s, u64 v) { char t[20]; int i = 19; t[i] = 0; do { t[--i]
 #define UDR_VK_INST(X) X(vkDestroyInstance) X(vkEnumeratePhysicalDevices) X(vkGetPhysicalDeviceProperties) \
     X(vkGetPhysicalDeviceFeatures2) X(vkGetPhysicalDeviceQueueFamilyProperties) X(vkGetPhysicalDeviceMemoryProperties) \
     X(vkCreateDevice) X(vkGetDeviceProcAddr) X(vkGetPhysicalDeviceFormatProperties)
-#define UDR_VK_DEV(X) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueSubmit) X(vkAllocateMemory) X(vkFreeMemory) \
+#define UDR_VK_DEV(X) X(vkDestroyDevice) X(vkGetDeviceQueue) X(vkDeviceWaitIdle) X(vkQueueSubmit) X(vkQueueBindSparse) X(vkAllocateMemory) X(vkFreeMemory) \
     X(vkMapMemory) X(vkUnmapMemory) X(vkCreateBuffer) X(vkDestroyBuffer) X(vkGetBufferMemoryRequirements) X(vkBindBufferMemory) \
     X(vkCreateImage) X(vkDestroyImage) X(vkGetImageMemoryRequirements) X(vkBindImageMemory) X(vkCreateImageView) X(vkDestroyImageView) \
     X(vkCreateSampler) X(vkDestroySampler) X(vkCreateShaderModule) X(vkDestroyShaderModule) X(vkCreatePipelineLayout) \
@@ -151,6 +151,7 @@ typedef struct {
     VkBuffer buf; u64 size;
     /* sampler / shader */
     VkSampler smp; VkShaderModule mod; u32 stage; u32 omask;   /* w46_m9_27: omask = the output locations 0-7 a shader module declares (0xFF when not read) */
+    u32 *spv; u32 nspv;   /* n661 IRPREP: a copy of the words, kept only while IR pipelines are being recorded */
     /* pipeline */
     VkPipeline pipe; VkPipelineLayout layout; VkDescriptorSetLayout dsl; int compute; u32 push_bytes, nbind, pstages; UdrBindingDesc bind[UDR_MAX_BINDINGS];
     u32 ncolor; u32 color_format[UDR_MAX_TARGETS]; u32 depth_format; u32 borrowed;   /* C5: borrowed = a pipeline-service UdrPipe registered by id (udr_pipe_register): its Vulkan objects belong to the caller */
@@ -225,7 +226,8 @@ struct UdrCtx {
     int ce_on; u32 tqfam, qf2[2]; VkQueue tq; VkCommandPool tpool; VkSemaphore cetl; u64 ce_v;   /* n269 COPYENG */
     int async; VkSemaphore tl; u64 tl_next, tl_retired; u32 cur; UdrSlot slot[UDR_NSLOT]; volatile u64 mkq[8]; u32 mkq_n; VkBuffer lagb; VkDeviceMemory lagm;   /* w46_3: lag_mb test buffer */
     VkSemaphore lagtl; u64 lag_v; u64 lq_v[64], lq_due[64]; volatile u32 lq_head, lq_tail, lag_err; volatile int lag_stop; void *lag_thr;   /* w46_4: lag_ms */
-    void *vma; void *stage_va, *hring_va; int budget_ext;   /* w46 M4 (UDR_CFG_VMA): UdrVma, VMA allocations of the live staging buffer and the host ring */
+    int sparse_ok; udr_u64 sparse_bytes; VkDeviceMemory sparse_mem[128]; u32 sparse_n;   /* n615: the ring's memory committed on demand */
+    void *vma; void *stage_va, *hring_va; int budget_ext; int mf_off, mf_nogrow; u32 mf_cool;   /* n295: mf_cool = allocations left that go straight to system memory after device-local memory refused one (no repeated submit-waits per refused texture) */   /* n295: mf_off = MEMFALL turned off (zero-init = on) */   /* w46 M4 (UDR_CFG_VMA): UdrVma, VMA allocations of the live staging buffer and the host ring */
     Res *rt_res; u32 rt_cap, rt_free;                       /* w46 M4: destroyed resources waiting in the VK_OBJECT retire kind (rt_free: free-list head + 1) */
     u32 rt_npend;   /* w46 M7 item 5: VK_OBJECT entries queued in the release module (udr's own count) */
     u64 rt_pend_bytes;                                      /* w46 M5: VMA bytes of those resources (released when their serial is done) */
@@ -340,15 +342,35 @@ static int submit_wait(UdrCtx *c);
 static int vma_pool_alloc(UdrCtx *c, const VkMemoryRequirements *mr, VkDeviceMemory *mem, u64 *off, Res *r);
 static void vma_poll(UdrCtx *c); static VkResult vma_host_buf(UdrCtx *c, VkBuffer buf, VkDeviceMemory *mem, void **map, void **va);
 #endif
-static int pool_alloc(UdrCtx *c, const VkMemoryRequirements *mr, VkDeviceMemory *mem, u64 *off, Res *r) {
+static int pool_alloc_t(UdrCtx *c, const VkMemoryRequirements *mr, VkDeviceMemory *mem, u64 *off, Res *r, int t);
+/* n295 MEMFALL: a memory type of a heap that is NOT device-local (system memory the GPU reads over the bus), allowed by bits; -1 = none */
+static int mem_type_sys(UdrCtx *c, u32 bits) {
+    for (u32 i = 0; i < c->mp.memoryTypeCount; i++) if ((bits & (1u << i)) && !(c->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)
+        && !(c->mp.memoryHeaps[c->mp.memoryTypes[i].heapIndex].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)) return (int)i;
+    return -1;
+}
+static int pool_alloc(UdrCtx *c, const VkMemoryRequirements *mr, VkDeviceMemory *mem, u64 *off, Res *r, int sysp) {
 #ifdef UDR_WITH_VMA
     if (c->vma) return vma_pool_alloc(c, mr, mem, off, r);   /* w46 M4 */
 #endif
     int t = mem_type(c, mr->memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); if (t < 0) t = mem_type(c, mr->memoryTypeBits, 0);
     if (t < 0) return 0;
+    int ts = c->mf_off ? -1 : mem_type_sys(c, mr->memoryTypeBits); if (ts == t) ts = -1;
+    if (sysp && ts >= 0 && pool_alloc_t(c, mr, mem, off, r, ts)) { c->st.mf_sysp_n++; c->st.mf_sysp_bytes += mr->size; return 1; }   /* n295: SYSPREF buffers (low-VRAM profile) */
+    if (ts >= 0 && c->mf_cool) { c->mf_cool--; c->mf_nogrow = 1; int ok_ = pool_alloc_t(c, mr, mem, off, r, t); c->mf_nogrow = 0; if (ok_) return 1;   /* room left in the device-local blocks: no new block, no wait */
+        if (pool_alloc_t(c, mr, mem, off, r, ts)) { c->st.mf_n++; c->st.mf_bytes += mr->size; if (r->kind == R_IMAGE) c->st.mf_img++; return 1; } }   /* n295: device-local retried every 256th allocation */
+    if (pool_alloc_t(c, mr, mem, off, r, t)) return 1;
+    if (ts >= 0) c->mf_cool = 255;
+    if (ts >= 0 && !sysp && pool_alloc_t(c, mr, mem, off, r, ts)) {   /* n295 MEMFALL: device-local memory refused it (out of VRAM / over the budget) -> system memory, correct but slower */
+        c->st.mf_n++; c->st.mf_bytes += mr->size; if (r->kind == R_IMAGE) c->st.mf_img++;
+        if (c->st.mf_n == 1) logs(c, "udr: n295 MEMFALL: device-local memory refused an allocation - this and later refused resources are placed in system memory (correct, slower; counts in the exit report)\n");
+        return 1; }
+    c->st.mf_fail++; return 0;
+}
+static int pool_alloc_t(UdrCtx *c, const VkMemoryRequirements *mr, VkDeviceMemory *mem, u64 *off, Res *r, int t) {
     /* large resources get their own allocation, freed with them (few enough for the drivers' allocation limit); in the
        shared blocks their holes fragmented memory that the many small buffers then could not fill */
-    if (mr->size >= DEDICATED_MIN) {
+    if (mr->size >= DEDICATED_MIN && !c->mf_nogrow) {
         if (c->dead_bytes >= DEDICATED_MIN && c->recording && !c->in_pass) { c->st.alloc_stalls++; submit_wait(c); }   /* destroyed memory back first (w46 M4: counted) */
         VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, mr->size, (u32)t};
         if (sim_alloc(c, &mai, &r->mem) == VK_SUCCESS) { *mem = r->mem; *off = 0; r->psize = mr->size; c->st.dedicated++; return 1; }
@@ -386,6 +408,7 @@ again:;
             c->mpool[i].used = o + need; *mem = c->mpool[i].mem; *off = o; r->pblock = i + 1; r->poff = o; r->psize = need; return 1;
         }
     }
+    if (c->mf_nogrow) return 0;   /* n295 */
     if (c->ndead && c->recording && !c->in_pass && !retried) {   /* before growing: let the destroyed resources go (after the GPU is done with them) and look again */
         c->st.alloc_stalls++; submit_wait(c); retried = 1; goto again;   /* (w46 M4: counted) */
     }
@@ -437,6 +460,11 @@ static void up_flush(UdrCtx *c) {
 enum { UDR_GPC_N = 4096 };
 extern int udr_opprof_on;
 int udr_gpucat; unsigned long long udr_gpc_ns[8], udr_gpc_cbs, udr_gpc_full;
+/* n409 PERF (measurement only, with --udr-gpucat): image copies by sub-kind = class x size. class 0 image copy colour, 1 image copy with a depth side,
+   2 image -> buffer from depth, 3 buffer -> image into depth, 4 image -> buffer from colour, 5 buffer -> image into colour; size 0 >= 4 M texels,
+   1 >= 1.5 M (1920x1080), 2 >= 0.3 M (960x540), 3 smaller. Time as GPUCAT (interval from the op's timestamp to the next change of kind). */
+unsigned long long udr_pfc_ns[24], udr_pfc_n[24];
+void (*udr_ev)(unsigned k, unsigned long long a, unsigned long long b);   /* n409 PERF (measurement only): timeline hook (runtime w50_ev): 40 / 41 = a waiting op begins / ends (a = op), 42 = vkQueueSubmit (a = 1 async, 0 with wait) */
 static void gpc_mark(UdrCtx *c, u32 cat) {
     if (!udr_gpucat || !c->ts_ok || !c->recording || !c->gpc_cat || cat == c->gpc_last) return;
     if (c->gpc_n >= UDR_GPC_N) { udr_gpc_full++; return; }
@@ -448,7 +476,7 @@ static void gpc_retire(UdrCtx *c, u64 t0, u64 t1) {
     if (vkGetQueryPoolResults(c->dev, c->tsq, 2, n - 2, (u64)(n - 2) * 8, v + 2, 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) return;
     if (!udr_opprof_on) { c->gpc_n = 2; return; }
     u64 prev = t0; u32 pc = c->gpc_cat[0];
-    for (u32 i = 2; i <= n; i++) { u64 t = i < n ? v[i] : t1; u64 d = (t - prev) & c->ts_mask; udr_gpc_ns[pc & 7] += (u64)((double)d * c->ts_period); prev = t; if (i < n) pc = c->gpc_cat[i]; }
+    for (u32 i = 2; i <= n; i++) { u64 t = i < n ? v[i] : t1; u64 d = (t - prev) & c->ts_mask; { u64 ns_ = (u64)((double)d * c->ts_period); if (pc >= 8 && pc < 32) { udr_pfc_ns[pc - 8] += ns_; udr_gpc_ns[7] += ns_; } else udr_gpc_ns[pc & 7] += ns_; } prev = t; if (i < n) pc = c->gpc_cat[i]; }
     udr_gpc_cbs++; c->gpc_n = 2;
 }
 static int begin(UdrCtx *c) {
@@ -508,6 +536,7 @@ static int submit_wait(UdrCtx *c) {
     if (c->ce_on && nfc_ == 2) { si.commandBufferCount = 1; si.pCommandBuffers = &fcbs_[1]; }   /* n273 (as the async path) */
     vkResetFences(c->dev, 1, &c->fence);
     r = vkQueueSubmit(c->q, 1, &si, c->fence); if (r) { note_lost(c, r, "vkQueueSubmit"); fail(c, "vkQueueSubmit", r, 0); return 0; }
+    if (udr_ev) udr_ev(42, 0, 0);
     r = wait_fence(c, c->fence, "vkWaitForFences (submit)"); if (r) { note_lost(c, r, "vkWaitForFences (submit)"); fail(c, "vkWaitForFences", r, 0); return 0; }
     if (c->ts_ok) { u64 v[2] = {0, 0};
         if (vkGetQueryPoolResults(c->dev, c->tsq, 0, 2, sizeof v, v, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
@@ -755,7 +784,7 @@ static void op_image_create(UdrCtx *c, const UdrImageCreate *a) {
         s_put(&q, ": "); s_dec(&q, mr.size >> 20); s_put(&q, " MB\n"); logs(c, t);
     }
     VkDeviceMemory pm; u64 po;
-    if (!pool_alloc(c, &mr, &pm, &po, r)) { fail(c, "image memory", 0, a->id); vkDestroyImage(c->dev, r->img, 0); r->kind = R_NONE; return; }
+    if (!pool_alloc(c, &mr, &pm, &po, r, 0)) { fail(c, "image memory", 0, a->id); vkDestroyImage(c->dev, r->img, 0); r->kind = R_NONE; return; }
     vkBindImageMemory(c->dev, r->img, pm, po);
     init_layout(c, r);
 }
@@ -811,7 +840,33 @@ static void op_buffer_adopt(UdrCtx *c, const UdrBufferAdopt *a) {   /* backend t
     Res *r = res_new(c, a->id, R_BUFFER); if (!r) return;
     UdrHi *e = &c->hi_tab[a->tok]; r->buf = e->b; r->size = e->size; __atomic_store_n(&e->adopted, 1, __ATOMIC_RELEASE);
 }
+/* n615: bind device memory to [off, off + bytes) of a sparse buffer. Backend thread (it owns the queue); waited on, so every later
+   submission sees the pages. A refusal is not an error: udr_sparse_bytes does not advance and the runtime keeps its old size. */
+static void op_buffer_commit(UdrCtx *c, u32 id, u64 off, u64 bytes) {
+    Res *r = res_get(c, id, R_BUFFER); if (!r || !c->sparse_ok || !bytes || c->sparse_n >= 128) return;
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->dev, r->buf, &mr);
+    u64 al = mr.alignment ? mr.alignment : 65536, lo = off / al * al, hi = (off + bytes + al - 1) / al * al; if (hi > mr.size) hi = mr.size; if (hi <= lo) return;
+    int t = -1; for (u32 i = 0; i < c->mp.memoryTypeCount; i++) if ((mr.memoryTypeBits >> i & 1) && (c->mp.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) { t = (int)i; break; }
+    if (t < 0) return;
+    VkMemoryAllocateInfo ai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, hi - lo, (u32)t}; VkDeviceMemory m = 0;
+    int full = c->sim_limit && c->st.sim_used + (hi - lo) > c->sim_limit;
+    if (full || vkAllocateMemory(c->dev, &ai, 0, &m)) {   /* n641: device-local memory refused it -> system memory (as n295 MEMFALL): correct, slower */
+        int ts = mem_type_sys(c, mr.memoryTypeBits); if (ts >= 0) ai.memoryTypeIndex = (u32)ts;
+        if (ts < 0 || vkAllocateMemory(c->dev, &ai, 0, &m)) { logs(c, "udr: n615 sparse commit refused (device-local and system memory)\n"); return; }
+        logs(c, "udr: n641 sparse commit placed in system memory\n"); }
+    VkSparseMemoryBind sb = {lo, hi - lo, m, 0, 0}; VkSparseBufferMemoryBindInfo bi = {r->buf, 1, &sb};
+    VkBindSparseInfo si = {VK_STRUCTURE_TYPE_BIND_SPARSE_INFO, 0, 0, 0, 1, &bi, 0, 0, 0, 0, 0, 0};
+    VkFenceCreateInfo fi = {VK_STRUCTURE_TYPE_FENCE_CREATE_INFO, 0, 0}; VkFence f = 0;
+    if (vkCreateFence(c->dev, &fi, 0, &f)) { vkFreeMemory(c->dev, m, 0); return; }
+    VkResult vr = vkQueueBindSparse(c->q, 1, &si, f); if (!vr) vr = vkWaitForFences(c->dev, 1, &f, VK_TRUE, ~0ull);
+    vkDestroyFence(c->dev, f, 0);
+    if (vr) { fail(c, "vkQueueBindSparse", vr, id); return; }
+    c->sparse_mem[c->sparse_n++] = m; __atomic_add_fetch(&c->sparse_bytes, bytes, __ATOMIC_RELEASE);
+}
+int udr_sparse_ok(const UdrCtx *c) { return c && c->sparse_ok; }
+udr_u64 udr_sparse_bytes(const UdrCtx *c) { return c ? __atomic_load_n(&c->sparse_bytes, __ATOMIC_ACQUIRE) : 0; }
 static void op_buffer_create(UdrCtx *c, const UdrBufferCreate *a) {
+    if (a->usage & 64) { op_buffer_commit(c, a->id, (u64)(a->usage >> 16) << 20, a->size); return; }   /* n615 GROW: offset in MB in the high bits */
     if (!a->size) { fail(c, "BUFFER_CREATE: size 0", 0, a->id); return; }
     Res *r = res_new(c, a->id, R_BUFFER); if (!r) return;
     r->size = a->size;
@@ -821,10 +876,12 @@ static void op_buffer_create(UdrCtx *c, const UdrBufferCreate *a) {
     if (a->usage & UDR_BUF_INDEX) u |= VK_BUFFER_USAGE_INDEX_BUFFER_BIT;
     VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, (a->size + 3) & ~3ull, u, VK_SHARING_MODE_EXCLUSIVE, 0, 0};
     if (c->ce_on) { bci.sharingMode = VK_SHARING_MODE_CONCURRENT; bci.queueFamilyIndexCount = 2; bci.pQueueFamilyIndices = c->qf2; }   /* n269 COPYENG */
+    if ((a->usage & 32) && c->sparse_ok) bci.flags = VK_BUFFER_CREATE_SPARSE_BINDING_BIT | VK_BUFFER_CREATE_SPARSE_RESIDENCY_BIT;   /* n615 SPARSE */
     VkResult vr = vkCreateBuffer(c->dev, &bci, 0, &r->buf); if (vr) { fail(c, "vkCreateBuffer", vr, a->id); r->kind = R_NONE; return; }
+    if (bci.flags & VK_BUFFER_CREATE_SPARSE_BINDING_BIT) return;   /* memory comes with the GROW records */
     VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->dev, r->buf, &mr);
     VkDeviceMemory pm; u64 po;
-    if (!pool_alloc(c, &mr, &pm, &po, r)) { fail(c, "buffer memory", 0, a->id); vkDestroyBuffer(c->dev, r->buf, 0); r->kind = R_NONE; return; }
+    if (!pool_alloc(c, &mr, &pm, &po, r, (a->usage & UDR_BUF_SYSPREF) != 0)) { fail(c, "buffer memory", 0, a->id); vkDestroyBuffer(c->dev, r->buf, 0); r->kind = R_NONE; return; }
     vkBindBufferMemory(c->dev, r->buf, pm, po);
 }
 static const VkFilter k_filter[] = {VK_FILTER_NEAREST, VK_FILTER_LINEAR};
@@ -865,12 +922,21 @@ static u32 spv_out_mask(const u32 *w, u32 n) {
         i += wc; }
     return m;
 }
+/* REGRESSION GUARD PERF-IRPREP (n661, user 27 Dec: 15-20 s freeze): compute, tessellation and geometry pipelines arrive in the IR stream and are
+   compiled by the executing thread the first time the game uses them (measured, driver-cold: 6.5 s, 5.3 s and 3.2 s stalls). Each one that
+   is created is handed to the runtime as a self-contained record (state + SPIR-V), which keeps it in the player's cache folder and builds
+   it again during preparation (udr_ir_build). The records hold translated game shaders: local only, never distributed. */
+#define UDR_IRREC_MAGIC 0x31505249u   /* "IRP1" */
+typedef struct { u32 magic, bytes, flags, patch_cp, gs_verts, gs_comps, nw[5], pad; UdrPipelineCreate a; } UdrIrRec;   /* words follow: vs, ps, cs, tcs | gs, tes */
+static void (*g_ir_record)(const void *, udr_u64);
+void udr_set_ir_record(void (*cb)(const void *, udr_u64)) { g_ir_record = cb; }
 static void op_shader_create(UdrCtx *c, const UdrShaderCreate *a, const u32 *words, u64 avail) {
     if (!a->nwords || (u64)a->nwords * 4 > avail || words[0] != 0x07230203) { fail(c, "SHADER_CREATE: not SPIR-V", 0, a->id); return; }
     Res *r = res_new(c, a->id, R_SHADER); if (!r) return;
     r->stage = a->stage; r->omask = g_psom ? spv_out_mask(words, a->nwords) : 0xFF;   /* w46_m9_27 */
     VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, (u64)a->nwords * 4, words};
-    VkResult vr = vkCreateShaderModule(c->dev, &ci, 0, &r->mod); if (vr) { fail(c, "vkCreateShaderModule", vr, a->id); r->kind = R_NONE; }
+    VkResult vr = vkCreateShaderModule(c->dev, &ci, 0, &r->mod); if (vr) { fail(c, "vkCreateShaderModule", vr, a->id); r->kind = R_NONE; return; }
+    if (g_ir_record && (r->spv = (u32 *)c->h.alloc((u64)a->nwords * 4))) { m_copy(r->spv, words, (u64)a->nwords * 4); r->nspv = a->nwords; }   /* n661 */
 }
 static const VkDescriptorType k_desc[] = {VK_DESCRIPTOR_TYPE_MAX_ENUM, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLER,
     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER};
@@ -900,6 +966,10 @@ static VkShaderStageFlags stage_bits(u32 stages) {
 /* the graphics pipeline of a description (shared by op_pipeline_create and the NGF pipeline service; thread-safe: it touches no context state;
    the vertex data is fetched by the shaders, so there is no vertex-input state) */
 /* w60_190: tcs_mod / tes_mod / patch_cp (0: none) add the native tessellation stages (UDR_OP_PIPELINE_CREATE_TESS) */
+/* REGRESSION GUARD PERF-IRCACHE (n652): pipelines made from the IR stream (compute, tessellation, geometry) were created without any
+   pipeline cache: compiled again in every launch, during play. They use the runtime's persistent cache. */
+static VkPipelineCache g_ir_pcache;
+void udr_set_ir_pcache(UdrCtx *c, void *pc) { (void)c; g_ir_pcache = (VkPipelineCache)(udr_u64)pc; }
 static VkResult build_gfx(const UdrCtx *c, const UdrPipelineCreate *a, VkShaderModule vs_mod, VkShaderModule ps_mod, VkShaderModule tcs_mod, VkShaderModule tes_mod, u32 patch_cp, VkShaderModule gs_mod,
     VkPipelineLayout layout, VkPipelineCache pcache, VkPipeline *out, u32 pomask) {   /* w46_m9_27: pomask = the fragment shader's output locations */
     int tess = tcs_mod && tes_mod; u32 psom_masked = 0;
@@ -953,6 +1023,61 @@ static VkResult build_gfx(const UdrCtx *c, const UdrPipelineCreate *a, VkShaderM
         layout, 0, 0, 0, -1};
     return vkCreateGraphicsPipelines(c->dev, pcache, 1, &ci, 0, out);
 }
+static VkResult ir_layout(const UdrCtx *c, const UdrPipelineCreate *a, int compute, int allg, VkDescriptorSetLayout *dsl, VkPipelineLayout *layout, const char **what) {
+    VkDescriptorSetLayoutBinding lb[UDR_MAX_BINDINGS];
+    for (u32 i = 0; i < a->nbind; i++) {
+        if (a->bind[i].type < 1 || a->bind[i].type > 6) { *what = "PIPELINE_CREATE: bad binding type"; return 0; }
+        VkDescriptorSetLayoutBinding b = {a->bind[i].binding, k_desc[a->bind[i].type], 1, compute ? VK_SHADER_STAGE_COMPUTE_BIT : allg ? VK_SHADER_STAGE_ALL_GRAPHICS : stage_bits(a->bind[i].stages), 0};
+        lb[i] = b;
+    }
+    VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 0, 0, a->nbind, lb};
+    VkResult vr = vkCreateDescriptorSetLayout(c->dev, &dl, 0, dsl); if (vr) { *what = "vkCreateDescriptorSetLayout"; return vr; }
+    VkPushConstantRange pr = {compute ? VK_SHADER_STAGE_COMPUTE_BIT : allg ? VK_SHADER_STAGE_ALL_GRAPHICS : (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT), 0, a->push_bytes};
+    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, dsl, a->push_bytes ? 1u : 0u, &pr};
+    if ((vr = vkCreatePipelineLayout(c->dev, &pl, 0, layout))) { *what = "vkCreatePipelineLayout"; return vr; }
+    return VK_SUCCESS;
+}
+/* n661 IRPREP: the record of a pipeline just created (the unused parts of the description zeroed, ids zeroed: one record per content) */
+static void ir_record(const UdrCtx *c, const UdrPipelineCreate *a, u32 patch_cp, const UdrPipelineCreateGs *g, u32 *const *w, const u32 *nw) {
+    u64 n = sizeof(UdrIrRec); for (int k = 0; k < 5; k++) n += (u64)nw[k] * 4;
+    u8 *m = (u8 *)c->h.alloc(n); if (!m) return;
+    UdrIrRec *h = (UdrIrRec *)m; { u8 *z = m; for (u64 i = 0; i < sizeof *h; i++) z[i] = 0; }
+    h->magic = UDR_IRREC_MAGIC; h->bytes = (u32)n; h->flags = (patch_cp ? 1u : 0u) | (g ? 2u : 0u); h->patch_cp = patch_cp; if (g) { h->gs_verts = g->out_vertices; h->gs_comps = g->out_comps; }
+    m_copy(&h->a, a, sizeof *a); h->a.id = 0; h->a.vs = 0; h->a.ps = 0; h->a.cs = 0;
+    for (u32 i = a->nbind; i < UDR_MAX_BINDINGS; i++) { u8 *z = (u8 *)&h->a.bind[i]; for (u64 j = 0; j < sizeof h->a.bind[i]; j++) z[j] = 0; }
+    for (u32 i = a->ncolor; i < UDR_MAX_TARGETS; i++) { h->a.color_format[i] = 0; u8 *z = (u8 *)&h->a.blend[i]; for (u64 j = 0; j < sizeof h->a.blend[i]; j++) z[j] = 0; }
+    u8 *o = m + sizeof *h; for (int k = 0; k < 5; k++) { h->nw[k] = nw[k]; if (nw[k]) { m_copy(o, w[k], (u64)nw[k] * 4); o += (u64)nw[k] * 4; } }
+    g_ir_record(m, n); c->h.free(m);
+}
+/* n661 IRPREP: build one recorded pipeline and free it again - the driver's caches (ours and the vendor's) keep the result, so the
+   creation during play is a cache hit. Thread-safe (no context state). 1 = built, 0 = the record is not usable here, -1 = the driver refused. */
+int udr_ir_build(UdrCtx *c, const void *rec, udr_u64 n) {
+    const UdrIrRec *h = (const UdrIrRec *)rec;
+    if (!c || c->lost || n < sizeof *h || h->magic != UDR_IRREC_MAGIC || h->bytes != n) return 0;
+    const UdrPipelineCreate *a = &h->a; u64 need = sizeof *h; for (int k = 0; k < 5; k++) need += (u64)h->nw[k] * 4;
+    if (need != n || a->nbind > UDR_MAX_BINDINGS || a->ncolor > UDR_MAX_TARGETS || a->push_bytes > 128 || (a->push_bytes & 3) || a->topology > UDR_TOPO_PATCHES) return 0;
+    int compute = h->nw[2] != 0, tess = (h->flags & 1) != 0, geo = (h->flags & 2) != 0;
+    if ((tess && (!c->tess_ok || !h->nw[3] || !h->nw[4])) || (geo && (!c->gs_ok || !h->nw[3])) || (!compute && !h->nw[0])) return 0;
+    VkShaderModule m[5] = {0, 0, 0, 0, 0}; const u32 *w = (const u32 *)((const u8 *)rec + sizeof *h), *ps = 0; u32 nps = 0; int res = 1;
+    for (int k = 0; k < 5 && res == 1; k++) { if (!h->nw[k]) continue; if (w[0] != 0x07230203) { res = 0; break; }
+        if (k == 1) { ps = w; nps = h->nw[k]; }
+        VkShaderModuleCreateInfo ci = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, (u64)h->nw[k] * 4, w}; if (vkCreateShaderModule(c->dev, &ci, 0, &m[k])) res = -1; w += h->nw[k]; }
+    VkDescriptorSetLayout dsl = 0; VkPipelineLayout layout = 0; VkPipeline pipe = 0; const char *what = 0;
+    if (res == 1) { ir_layout(c, a, compute, tess || geo, &dsl, &layout, &what); if (what) res = -1; }
+    if (res == 1) {
+        VkResult vr;
+        if (compute) { VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, 0, 0,
+                {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_COMPUTE_BIT, m[2], "main", 0}, layout, 0, -1};
+            vr = vkCreateComputePipelines(c->dev, g_ir_pcache, 1, &ci, 0, &pipe); }
+        else vr = build_gfx(c, a, m[0], m[1], tess ? m[3] : 0, tess ? m[4] : 0, tess ? h->patch_cp : 0, geo ? m[3] : 0, layout, g_ir_pcache, &pipe, g_psom && ps ? spv_out_mask(ps, nps) : 0xFF);
+        if (vr) res = -1;
+    }
+    if (pipe) vkDestroyPipeline(c->dev, pipe, 0);
+    if (layout) vkDestroyPipelineLayout(c->dev, layout, 0);
+    if (dsl) vkDestroyDescriptorSetLayout(c->dev, dsl, 0);
+    for (int k = 0; k < 5; k++) if (m[k]) vkDestroyShaderModule(c->dev, m[k], 0);
+    return res;
+}
 static void op_pipeline_create(UdrCtx *c, const UdrPipelineCreate *a, const UdrPipelineCreateTess *t, const UdrPipelineCreateGs *g) {
     if (c->lost) return;   /* device lost: no pipeline builds */
     int compute = a->cs != 0;
@@ -978,32 +1103,29 @@ static void op_pipeline_create(UdrCtx *c, const UdrPipelineCreate *a, const UdrP
        into the freed old table. On Windows the old table (over 1 MB) is returned to the system at once, so reading it
        faulted (the silent stop at 15284 step 52 and 6162 step 58 on the RTX, STATUS 30a); glibc kept it mapped. */
     VkShaderModule vs_mod = vs ? vs->mod : 0, ps_mod = ps ? ps->mod : 0, cs_mod = cs ? cs->mod : 0; u32 pomask = ps ? ps->omask : 0xFF;   /* w46_m9_27 */
+    u32 *iw[5] = {0, 0, 0, 0, 0}; u32 inw[5] = {0, 0, 0, 0, 0};   /* n661: the words (their own allocations: stable when the table moves) */
+    if (g_ir_record) { Res *x[5] = {vs, ps, cs, 0, 0};
+        if (t) { x[3] = res_get(c, t->tcs, R_SHADER); x[4] = res_get(c, t->tes, R_SHADER); } else if (g) x[3] = res_get(c, g->gs, R_SHADER);
+        for (int k = 0; k < 5; k++) if (x[k]) { iw[k] = x[k]->spv; inw[k] = x[k]->nspv; } }
     vs = ps = cs = 0;
     Res *r = res_new(c, a->id, R_PIPELINE); if (!r) return;
     r->compute = compute; r->push_bytes = a->push_bytes; r->nbind = a->nbind; r->pstages = compute ? VK_SHADER_STAGE_COMPUTE_BIT : (t || g) ? VK_SHADER_STAGE_ALL_GRAPHICS : (VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT); m_copy(r->bind, a->bind, sizeof a->bind);
     r->ncolor = a->ncolor; m_copy(r->color_format, a->color_format, sizeof a->color_format); r->depth_format = a->depth_format;
-    VkDescriptorSetLayoutBinding lb[UDR_MAX_BINDINGS];
-    for (u32 i = 0; i < a->nbind; i++) {
-        if (a->bind[i].type < 1 || a->bind[i].type > 6) { fail(c, "PIPELINE_CREATE: bad binding type", 0, a->id); r->kind = R_NONE; return; }
-        VkDescriptorSetLayoutBinding b = {a->bind[i].binding, k_desc[a->bind[i].type], 1, compute ? VK_SHADER_STAGE_COMPUTE_BIT : (t || g) ? VK_SHADER_STAGE_ALL_GRAPHICS : stage_bits(a->bind[i].stages), 0};
-        lb[i] = b;
-    }
-    VkDescriptorSetLayoutCreateInfo dl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 0, 0, a->nbind, lb};
-    VkResult vr = vkCreateDescriptorSetLayout(c->dev, &dl, 0, &r->dsl); if (vr) { fail(c, "vkCreateDescriptorSetLayout", vr, a->id); r->kind = R_NONE; return; }
-    VkPushConstantRange pr = {r->pstages, 0, a->push_bytes};
-    VkPipelineLayoutCreateInfo pl = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &r->dsl, a->push_bytes ? 1u : 0u, &pr};
-    if ((vr = vkCreatePipelineLayout(c->dev, &pl, 0, &r->layout))) { fail(c, "vkCreatePipelineLayout", vr, a->id); r->kind = R_NONE; return; }
+    { const char *what = 0; VkResult lr = ir_layout(c, a, compute, t || g, &r->dsl, &r->layout, &what);
+      if (what) { fail(c, what, lr, a->id); r->kind = R_NONE; return; } }
+    VkResult vr;
     if (compute) {
         VkComputePipelineCreateInfo ci = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, 0, 0,
             {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_COMPUTE_BIT, cs_mod, "main", 0}, r->layout, 0, -1};
-        vr = vkCreateComputePipelines(c->dev, 0, 1, &ci, 0, &r->pipe);
+        vr = vkCreateComputePipelines(c->dev, g_ir_pcache, 1, &ci, 0, &r->pipe);
         note_lost(c, vr, "vkCreateComputePipelines");
     } else {
-        vr = build_gfx(c, a, vs_mod, ps_mod, tcs_mod, tes_mod, patch_cp, gs_mod, r->layout, 0, &r->pipe, pomask);
+        vr = build_gfx(c, a, vs_mod, ps_mod, tcs_mod, tes_mod, patch_cp, gs_mod, r->layout, g_ir_pcache, &r->pipe, pomask);
         note_lost(c, vr, "vkCreateGraphicsPipelines");
     }
     if (vr) { fail(c, "pipeline creation", vr, a->id); r->kind = R_NONE; return; }
     c->st.pipelines++;
+    if (g_ir_record && (compute ? iw[2] != 0 : iw[0] && (!a->ps || iw[1]) && (!t || (iw[3] && iw[4])) && (!g || iw[3]))) ir_record(c, a, patch_cp, g, iw, inw);   /* n661 */
 }
 /* ---------------------------------------------------------------- NGF C3: pipeline service (thread-safe)
    Pipelines made outside the IR stream, from worker threads, with a driver pipeline cache. They touch no context state (no
@@ -1115,6 +1237,7 @@ static void res_free(UdrCtx *c, Res *r) {
     if (r->va) { udr_vma_free((UdrVma *)c->vma, r->va); r->va = 0; }   /* w46 M4: only reached once the VK_OBJECT serial is done (or nothing was in flight) */
 #endif
     if (r->smp) vkDestroySampler(c->dev, r->smp, 0);
+    if (r->spv) { c->h.free(r->spv); r->spv = 0; }   /* n661 */
     if (r->mod) vkDestroyShaderModule(c->dev, r->mod, 0);
     if (r->borrowed) { r->pipe = 0; r->layout = 0; r->dsl = 0; }   /* C5: the caller (udr_pipe_free) owns them */
     if (r->pipe) vkDestroyPipeline(c->dev, r->pipe, 0);
@@ -1390,6 +1513,7 @@ static int submit_async(UdrCtx *c, int wait) {
             cbp_ = &fcbs_[1]; nfc_ = 1; }   /* n273: the transfer-pool fcb is never submitted on the graphics queue (a failed copy submit is a lost device: logged by ce_submit) */
         VkSubmitInfo si = {VK_STRUCTURE_TYPE_SUBMIT_INFO, &ts, nw, nw ? ws : 0, nw ? wst : 0, nfc_, cbp_, ns, ss};
         r = vkQueueSubmit(c->q, 1, &si, VK_NULL_HANDLE); if (r) { note_lost(c, r, "vkQueueSubmit"); fail(c, "vkQueueSubmit", r, 0); return 0; }
+        if (udr_ev) udr_ev(42, 1, v);
         c->tl_next = v; c->st.timeline_value = v; c->st.submits++;
         UdrSlot *s = &c->slot[c->cur]; s->busy = 1; s->val = v;
         if (c->mk_has) { s->mk_tag = c->mk_pend; s->mk_has = 1; c->mk_has = 0;
@@ -1796,10 +1920,39 @@ static void op_barrier(UdrCtx *c, const UdrBarrier *a, const UdrId *ids, u64 ava
     if (a->kind == UDR_BARRIER_ALL || !a->count) { c->epoch++; return; }
     for (u32 i = 0; i < a->count && (u64)(i + 1) * 4 <= avail; i++) { if (ids[i] < c->nres) c->res[ids[i]].wr_epoch = 0; }
 }
+/* n434 FRING (agent GROUND, dev; only fed with --ngf-c5-probe-from 883): 48 x 27 single texels of a pass's colour target copied into a
+   host ring of 2048 slots. No submit and no CPU wait: the runtime reads it only after the exposure target has spiked (white menu flash). */
+void *volatile udr_fring_map; unsigned udr_fring_info[2048][3];
+static void fring_copy(UdrCtx *c, Res *r, const UdrReadback *a, u32 q) {
+    static VkBuffer b; static VkDeviceMemory m; static VkBufferImageCopy bic[48 * 27]; static int dead;
+    const FmtInfo *fi = &g_fmt[r->fmt]; u32 w = r->w >> a->mip, h = r->h >> a->mip; const u64 ss = 48 * 27 * 8;
+    udr_fring_info[q][0] = 0;
+    if (dead || w < 480 || h < 27 || fi->block != 1 || fi->bytes > 8 || !(fi->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) return;
+    if (!b) { VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, ss * 2048, VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0};
+        void *p = 0; dead = 1;
+        if (vkCreateBuffer(c->dev, &bci, 0, &b)) return;
+#ifdef UDR_WITH_VMA
+        if (c->vma) { void *va = 0; if (vma_host_buf(c, b, &m, &p, &va)) return; } else
+#endif
+        { VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->dev, b, &mr);
+          int t = mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT);
+          if (t < 0) t = mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+          VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, mr.size, (u32)t};
+          if (t < 0 || sim_alloc(c, &mai, &m) || vkBindBufferMemory(c->dev, b, m, 0) || vkMapMemory(c->dev, m, 0, VK_WHOLE_SIZE, 0, &p)) return; }
+        dead = 0; __atomic_store_n(&udr_fring_map, p, __ATOMIC_RELEASE); }
+    if (!begin(c)) return;
+    full_barrier(c); c->st.barriers_auto++;
+    for (u32 y = 0; y < 27; y++) for (u32 x = 0; x < 48; x++) { VkBufferImageCopy v = {q * ss + (u64)(y * 48 + x) * fi->bytes, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, a->mip, a->layer, 1},
+        {(int)(x * w / 48 + w / 96), (int)(y * h / 27 + h / 54), 0}, {1, 1, 1}}; bic[y * 48 + x] = v; }
+    vkCmdCopyImageToBuffer(c->cb, r->img, VK_IMAGE_LAYOUT_GENERAL, b, 48 * 27, bic);
+    { VkMemoryBarrier hr = {VK_STRUCTURE_TYPE_MEMORY_BARRIER, 0, VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_HOST_READ_BIT}; vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &hr, 0, 0, 0, 0); }
+    udr_fring_info[q][0] = w; udr_fring_info[q][1] = h; udr_fring_info[q][2] = r->fmt;
+}
 static void op_readback(UdrCtx *c, const UdrReadback *a) {
     Res *r = res_get(c, a->image, R_IMAGE);
     if (!r || a->mip >= r->mips || (a->layer != UDR_READBACK_ALL && a->layer >= r->layers)) { fail(c, "READBACK: bad image", 0, a->image); return; }
     if (c->in_pass) { fail(c, "READBACK inside a pass", 0, a->image); return; }
+    if ((a->tag & 0xFFFFF000u) == 0x4E500000u) { if (a->layer != UDR_READBACK_ALL) fring_copy(c, r, a, a->tag & 2047); return; }   /* n434 FRING */
     const FmtInfo *fi = &g_fmt[r->fmt];
     u32 w = r->w >> a->mip, h = r->h >> a->mip; if (!w) w = 1; if (!h) h = 1;
     u32 bw = (w + fi->block - 1) / fi->block, bh = (h + fi->block - 1) / fi->block;
@@ -1981,6 +2134,7 @@ static void op_copy_to_host(UdrCtx *c, const UdrCopyToHost *a) {   /* no wait: c
     vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 0, 0, 1, &b1, 0, 0);
 }
 void *udr_host_ring(const UdrCtx *c) { return c ? __atomic_load_n(&c->hring_map, __ATOMIC_ACQUIRE) : 0; }
+void udr_set_mem_fallback(UdrCtx *c, int on) { if (c) c->mf_off = !on; }   /* n295 */
 int udr_set_host_ring_bytes(UdrCtx *c, udr_u64 n) { if (!c || c->hring || n < (1ull << 20)) return 0; c->hring_bytes = n; return 1; }   /* w60_259 B: before the first COPY_TO_HOST only */
 static void op_readback_buffer(UdrCtx *c, const UdrReadbackBuffer *a) {
     Res *r = res_get(c, a->buffer, R_BUFFER);
@@ -1995,18 +2149,204 @@ static void op_readback_buffer(UdrCtx *c, const UdrReadbackBuffer *a) {
     if (c->h.readback) c->h.readback(c->h.user, a->tag, 0, 0, 0, c->stage_map, a->bytes);
 }
 
+/* ---------------------------------------------------------------- n411 PERF (experimental; udr_dz, set by the runtime from switch 0x7fa = 1 route / 0x7fb = 2 verify; 0 = nothing here runs)
+   Depth-copy route. Today a depth image reaches its sampled R32F / R16 image as IMAGE_TO_BUFFER (depth aspect -> staging buffer) [BARRIER]
+   BUFFER_TO_IMAGE (staging buffer -> colour image): 27 pairs a frame, a 1080p pair 0.51 ms of GPU time. With udr_dz = 1 such a pair (found by looking
+   ahead in the same record batch: same buffer, offset, w, h, row_texels; D32F / D32F+S8 -> R32F or D16 / D16+S8 -> R16_UNORM; mip 0) is done at the
+   BUFFER_TO_IMAGE record as ONE full-screen pass: fragment (x, y) = texelFetch of the depth aspect at (x, y), render area w x h, load LOAD. Same place
+   in the stream, same destination texels; the staging buffer is not filled (every user of it writes it before reading). Stencil: the pass reads a
+   depth-aspect view and writes a colour image only (as the old pair: DEPTH aspect only). MSAA: UDR images are single-sample. Everything else stays on
+   the old route (counted). udr_dz = 2 (verify): the old route runs unchanged (the destination holds its texels); then the pass writes a scratch image
+   of the destination format and a compute shader compares scratch and destination texel by texel (bit patterns), adding mismatches atomically to a
+   host-visible counter (0 = R32F, 1 = R16). Control: on the first compare of each format the scratch is also compared with an image cleared to a
+   constant (counters 2 / 3: must be about w x h = the compare can see differences). */
+int udr_dz; unsigned long long udr_dz_n[16];   /* 0 pairs through the pass, 1 depth image->buffer with no partner in the batch, 2 format pair not covered, 3 mip / usage / size not covered, 4 pass not possible -> old route, 5 / 6 verify compares R32F / R16, 7 verify not compared, 8 / 9 texels compared, 10 / 11 control texels */
+/* SPIR-V assembled with spirv-as from hand-written assembly (sources: W/agents/perf/n411_spvasm.txt): vs = full-screen triangle, fs = texelFetch(.r) at the fragment, cs = texel compare with an atomic counter */
+static const u32 spv_n411_dz_vs[] = {0x7230203,0x10300,0x70000,0x1c,0x0,0x20011,0x1,0x3000e,0x0,0x1,0x7000f,0x0,0x1,0x6e69616d,0x0,0x2,0x3,0x40047,0x2,0xb,0x2a,0x40047,0x3,0xb,0x0,0x20013,0x4,0x30021,0x5,0x4,0x40015,0x6,0x20,0x1,0x30016,0x7,0x20,0x40017,0x8,0x7,0x4,0x40020,0x9,0x1,0x6,0x40020,0xa,0x3,0x8,0x4003b,0x9,0x2,0x1,0x4003b,0xa,0x3,0x3,0x4002b,0x6,0xb,0x1,0x4002b,0x6,0xc,0x2,0x4002b,0x7,0xd,0x0,0x4002b,0x7,0xe,0x3f800000,0x4002b,0x7,0xf,0x40000000,0x50036,0x4,0x1,0x0,0x5,0x200f8,0x10,0x4003d,0x6,0x11,0x2,0x500c4,0x6,0x12,0x11,0xb,0x500c7,0x6,0x13,0x12,0xc,0x500c7,0x6,0x14,0x11,0xc,0x4006f,0x7,0x15,0x13,0x4006f,0x7,0x16,0x14,0x50085,0x7,0x17,0x15,0xf,0x50085,0x7,0x18,0x16,0xf,0x50083,0x7,0x19,0x17,0xe,0x50083,0x7,0x1a,0x18,0xe,0x70050,0x8,0x1b,0x19,0x1a,0xd,0xe,0x3003e,0x3,0x1b,0x100fd,0x10038};
+static const u32 spv_n411_dz_fs[] = {0x7230203,0x10300,0x70000,0x19,0x0,0x20011,0x1,0x3000e,0x0,0x1,0x7000f,0x4,0x1,0x6e69616d,0x0,0x2,0x3,0x30010,0x1,0x7,0x40047,0x2,0xb,0xf,0x40047,0x3,0x1e,0x0,0x40047,0x4,0x22,0x0,0x40047,0x4,0x21,0x0,0x20013,0x5,0x30021,0x6,0x5,0x40015,0x7,0x20,0x1,0x30016,0x8,0x20,0x40017,0x9,0x8,0x4,0x40017,0xa,0x8,0x2,0x40017,0xb,0x7,0x2,0x90019,0xc,0x8,0x1,0x0,0x0,0x0,0x1,0x0,0x3001b,0xd,0xc,0x40020,0xe,0x0,0xd,0x4003b,0xe,0x4,0x0,0x40020,0xf,0x1,0x9,0x4003b,0xf,0x2,0x1,0x40020,0x10,0x3,0x9,0x4003b,0x10,0x3,0x3,0x4002b,0x7,0x11,0x0,0x50036,0x5,0x1,0x0,0x6,0x200f8,0x12,0x4003d,0x9,0x13,0x2,0x7004f,0xa,0x14,0x13,0x13,0x0,0x1,0x4006e,0xb,0x15,0x14,0x4003d,0xd,0x16,0x4,0x40064,0xc,0x17,0x16,0x7005f,0x9,0x18,0x17,0x15,0x2,0x11,0x3003e,0x3,0x18,0x100fd,0x10038};
+static const u32 spv_n411_dz_cs[] = {0x7230203,0x10300,0x70000,0x41,0x0,0x20011,0x1,0x3000e,0x0,0x1,0x6000f,0x5,0x1,0x6e69616d,0x0,0x2,0x60010,0x1,0x11,0x8,0x8,0x1,0x40047,0x2,0xb,0x1c,0x40047,0x3,0x22,0x0,0x40047,0x3,0x21,0x0,0x40047,0x4,0x22,0x0,0x40047,0x4,0x21,0x1,0x40047,0x5,0x22,0x0,0x40047,0x5,0x21,0x2,0x40047,0x6,0x6,0x4,0x30047,0x7,0x2,0x50048,0x7,0x0,0x23,0x0,0x30047,0x8,0x2,0x50048,0x8,0x0,0x23,0x0,0x50048,0x8,0x1,0x23,0x4,0x50048,0x8,0x2,0x23,0x8,0x20013,0x9,0x30021,0xa,0x9,0x20014,0xb,0x40015,0xc,0x20,0x1,0x40015,0xd,0x20,0x0,0x30016,0xe,0x20,0x40017,0xf,0xe,0x4,0x40017,0x10,0xd,0x3,0x40017,0x11,0xd,0x2,0x40017,0x12,0xc,0x2,0x90019,0x13,0xe,0x1,0x0,0x0,0x0,0x1,0x0,0x3001b,0x14,0x13,0x40020,0x15,0x0,0x14,0x4003b,0x15,0x3,0x0,0x4003b,0x15,0x4,0x0,0x3001d,0x6,0xd,0x3001e,0x7,0x6,0x40020,0x16,0xc,0x7,0x4003b,0x16,0x5,0xc,0x40020,0x17,0xc,0xd,0x5001e,0x8,0xd,0xd,0xd,0x40020,0x18,0x9,0x8,0x4003b,0x18,0x19,0x9,0x40020,0x1a,0x9,0xd,0x40020,0x1b,0x1,0x10,0x4003b,0x1b,0x2,0x1,0x4002b,0xc,0x1c,0x0,0x4002b,0xc,0x1d,0x1,0x4002b,0xc,0x1e,0x2,0x4002b,0xd,0x1f,0x0,0x4002b,0xd,0x20,0x1,0x50036,0x9,0x1,0x0,0xa,0x200f8,0x21,0x4003d,0x10,0x22,0x2,0x50051,0xd,0x23,0x22,0x0,0x50051,0xd,0x24,0x22,0x1,0x50041,0x1a,0x25,0x19,0x1c,0x4003d,0xd,0x26,0x25,0x50041,0x1a,0x27,0x19,0x1d,0x4003d,0xd,0x28,0x27,0x500b0,0xb,0x29,0x23,0x26,0x500b0,0xb,0x2a,0x24,0x28,0x500a7,0xb,0x2b,0x29,0x2a,0x300f7,0x2c,0x0,0x400fa,0x2b,0x2d,0x2c,0x200f8,0x2d,0x7004f,0x11,0x2e,0x22,0x22,0x0,0x1,0x4007c,0x12,0x2f,0x2e,0x4003d,0x14,0x30,0x3,0x40064,0x13,0x31,0x30,0x7005f,0xf,0x32,0x31,0x2f,0x2,0x1c,0x4003d,0x14,0x33,0x4,0x40064,0x13,0x34,0x33,0x7005f,0xf,0x35,0x34,0x2f,0x2,0x1c,0x50051,0xe,0x36,0x32,0x0,0x50051,0xe,0x37,0x35,0x0,0x4007c,0xd,0x38,0x36,0x4007c,0xd,0x39,0x37,0x500ab,0xb,0x3a,0x38,0x39,0x300f7,0x3b,0x0,0x400fa,0x3a,0x3c,0x3b,0x200f8,0x3c,0x50041,0x1a,0x3d,0x19,0x1e,0x4003d,0xd,0x3e,0x3d,0x60041,0x17,0x3f,0x5,0x1c,0x3e,0x700ea,0xd,0x40,0x3f,0x20,0x1f,0x20,0x200f9,0x3b,0x200f8,0x3b,0x200f9,0x2c,0x200f8,0x2c,0x100fd,0x10038};
+static struct { int st; VkShaderModule vs, fs, cs; VkSampler smp; VkDescriptorSetLayout dsl, cdsl; VkPipelineLayout pl, cpl; VkPipeline pipe[2], cpipe; VkBuffer cbuf; VkDeviceMemory cmem; volatile u32 *cnt;
+    const u8 *partner; UdrImageToBuffer src; struct { u32 key, w, h; VkImage img; VkDeviceMemory mem; VkImageView view; } scr[24]; u32 nscr; int ctl[2]; } g_dz;
+unsigned udr_dz_mis(int i) { return g_dz.cnt && i >= 0 && i < 16 ? g_dz.cnt[i] : 0; }
+static int dz_fi(const Res *s, const Res *d) {   /* 0 = D32F -> R32F, 1 = D16 -> R16, -1 = not covered */
+    if ((s->fmt == UDR_FMT_D32_FLOAT || s->fmt == UDR_FMT_D32_FLOAT_S8_UINT) && d->fmt == UDR_FMT_R32_FLOAT) return 0;
+    if ((s->fmt == UDR_FMT_D16_UNORM || s->fmt == UDR_FMT_D16_UNORM_S8_UINT) && d->fmt == UDR_FMT_R16_UNORM) return 1;
+    return -1; }
+static int dz_init(UdrCtx *c) {
+    if (g_dz.st) return g_dz.st == 1;
+    g_dz.st = -1; VkResult r;
+    logs(c, dev_has_ext(c, "VK_KHR_maintenance8") ? "udr: n411 PERF depth-copy route: the driver REPORTS VK_KHR_maintenance8 (depth -> colour vkCmdCopyImage; not used, the full-screen pass is the route)\n"
+                                                  : "udr: n411 PERF depth-copy route: the driver does NOT report VK_KHR_maintenance8; the full-screen pass is the route\n");
+    VkShaderModuleCreateInfo m0 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, sizeof spv_n411_dz_vs, spv_n411_dz_vs}, m1 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, sizeof spv_n411_dz_fs, spv_n411_dz_fs},
+        m2 = {VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO, 0, 0, sizeof spv_n411_dz_cs, spv_n411_dz_cs};
+    if ((r = vkCreateShaderModule(c->dev, &m0, 0, &g_dz.vs)) || (r = vkCreateShaderModule(c->dev, &m1, 0, &g_dz.fs)) || (r = vkCreateShaderModule(c->dev, &m2, 0, &g_dz.cs))) { fail(c, "n411 depth route: shader module", r, 0); return 0; }
+    VkSamplerCreateInfo sci; m_zero(&sci, sizeof sci); sci.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO; sci.magFilter = sci.minFilter = VK_FILTER_NEAREST; sci.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sci.addressModeU = sci.addressModeV = sci.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE;
+    if ((r = vkCreateSampler(c->dev, &sci, 0, &g_dz.smp))) { fail(c, "n411 depth route: sampler", r, 0); return 0; }
+    VkDescriptorSetLayoutBinding b0 = {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, 0};
+    VkDescriptorSetLayoutCreateInfo dli = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 0, 0, 1, &b0};
+    if ((r = vkCreateDescriptorSetLayout(c->dev, &dli, 0, &g_dz.dsl))) { fail(c, "n411 depth route: set layout", r, 0); return 0; }
+    VkPipelineLayoutCreateInfo pli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &g_dz.dsl, 0, 0};
+    if ((r = vkCreatePipelineLayout(c->dev, &pli, 0, &g_dz.pl))) { fail(c, "n411 depth route: pipeline layout", r, 0); return 0; }
+    for (int fi = 0; fi < 2; fi++) {
+        VkPipelineShaderStageCreateInfo ss[2] = {{VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_VERTEX_BIT, g_dz.vs, "main", 0}, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_FRAGMENT_BIT, g_dz.fs, "main", 0}};
+        VkPipelineVertexInputStateCreateInfo vi; m_zero(&vi, sizeof vi); vi.sType = VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO;
+        VkPipelineInputAssemblyStateCreateInfo ia; m_zero(&ia, sizeof ia); ia.sType = VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO; ia.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        VkPipelineViewportStateCreateInfo vp; m_zero(&vp, sizeof vp); vp.sType = VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO; vp.viewportCount = 1; vp.scissorCount = 1;
+        VkPipelineRasterizationStateCreateInfo rs; m_zero(&rs, sizeof rs); rs.sType = VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO; rs.polygonMode = VK_POLYGON_MODE_FILL; rs.cullMode = VK_CULL_MODE_NONE; rs.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE; rs.lineWidth = 1.0f;
+        VkPipelineMultisampleStateCreateInfo ms; m_zero(&ms, sizeof ms); ms.sType = VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO; ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+        VkPipelineColorBlendAttachmentState ba; m_zero(&ba, sizeof ba); ba.colorWriteMask = 0xF;
+        VkPipelineColorBlendStateCreateInfo cbs; m_zero(&cbs, sizeof cbs); cbs.sType = VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO; cbs.attachmentCount = 1; cbs.pAttachments = &ba;
+        VkDynamicState dyn[2] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR}; VkPipelineDynamicStateCreateInfo dsi = {VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO, 0, 0, 2, dyn};
+        VkFormat cf = fi ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT;
+        VkPipelineRenderingCreateInfo prc = {VK_STRUCTURE_TYPE_PIPELINE_RENDERING_CREATE_INFO, 0, 0, 1, &cf, VK_FORMAT_UNDEFINED, VK_FORMAT_UNDEFINED};
+        VkGraphicsPipelineCreateInfo gp; m_zero(&gp, sizeof gp); gp.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO; gp.pNext = &prc; gp.stageCount = 2; gp.pStages = ss; gp.pVertexInputState = &vi; gp.pInputAssemblyState = &ia;
+        gp.pViewportState = &vp; gp.pRasterizationState = &rs; gp.pMultisampleState = &ms; gp.pColorBlendState = &cbs; gp.pDynamicState = &dsi; gp.layout = g_dz.pl; gp.basePipelineIndex = -1;
+        if ((r = vkCreateGraphicsPipelines(c->dev, 0, 1, &gp, 0, &g_dz.pipe[fi]))) { fail(c, "n411 depth route: pipeline", r, (u64)fi); return 0; } }
+    if (udr_dz == 2) {
+        VkDescriptorSetLayoutBinding cb3[3] = {{0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0}, {1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0}, {2, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, 0}};
+        VkDescriptorSetLayoutCreateInfo cdl = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO, 0, 0, 3, cb3};
+        if ((r = vkCreateDescriptorSetLayout(c->dev, &cdl, 0, &g_dz.cdsl))) { fail(c, "n411 verify: set layout", r, 0); return 0; }
+        VkPushConstantRange pcr = {VK_SHADER_STAGE_COMPUTE_BIT, 0, 12};
+        VkPipelineLayoutCreateInfo cpli = {VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, 0, 0, 1, &g_dz.cdsl, 1, &pcr};
+        if ((r = vkCreatePipelineLayout(c->dev, &cpli, 0, &g_dz.cpl))) { fail(c, "n411 verify: pipeline layout", r, 0); return 0; }
+        VkComputePipelineCreateInfo cpi = {VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO, 0, 0, {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, 0, 0, VK_SHADER_STAGE_COMPUTE_BIT, g_dz.cs, "main", 0}, g_dz.cpl, 0, -1};
+        if ((r = vkCreateComputePipelines(c->dev, 0, 1, &cpi, 0, &g_dz.cpipe))) { fail(c, "n411 verify: pipeline", r, 0); return 0; }
+        VkBufferCreateInfo bci = {VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, 0, 0, 64, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_SHARING_MODE_EXCLUSIVE, 0, 0};
+        if ((r = vkCreateBuffer(c->dev, &bci, 0, &g_dz.cbuf))) { fail(c, "n411 verify: counter buffer", r, 0); return 0; }
+        VkMemoryRequirements mr; vkGetBufferMemoryRequirements(c->dev, g_dz.cbuf, &mr);
+        int ty = mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
+        VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, mr.size, (u32)ty}; void *map = 0;
+        if (ty < 0 || (r = sim_alloc(c, &mai, &g_dz.cmem))) { fail(c, "n411 verify: counter memory", r, 0); return 0; }
+        vkBindBufferMemory(c->dev, g_dz.cbuf, g_dz.cmem, 0);
+        if ((r = vkMapMemory(c->dev, g_dz.cmem, 0, VK_WHOLE_SIZE, 0, &map))) { fail(c, "n411 verify: map", r, 0); return 0; }
+        g_dz.cnt = (volatile u32 *)map; for (int i = 0; i < 16; i++) g_dz.cnt[i] = 0; }
+    g_dz.st = 1; return 1;
+}
+static int dz_pass(UdrCtx *c, Res *s, u32 smip, u32 slayer, VkImageView dview, u32 w, u32 h, int fi) {   /* outside a pass, recording: depth aspect of s -> the colour view, texel for texel */
+    if (c->dsets_in_pool >= 4000) return 0;
+    VkDescriptorSet ds; VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, c->dpool, 1, &g_dz.dsl};
+    if (vkAllocateDescriptorSets(c->dev, &ai, &ds)) return 0;
+    c->dsets_in_pool++; c->st.descriptor_sets++;
+    VkDescriptorImageInfo ii = {g_dz.smp, image_view(c, s, smip, 1, slayer, 1, 0, 0, 0), VK_IMAGE_LAYOUT_GENERAL};
+    VkWriteDescriptorSet wd = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ii, 0, 0};
+    vkUpdateDescriptorSets(c->dev, 1, &wd, 0, 0);
+    VkRenderingAttachmentInfo ca = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO, 0, dview, VK_IMAGE_LAYOUT_GENERAL, VK_RESOLVE_MODE_NONE, 0, VK_IMAGE_LAYOUT_UNDEFINED, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, {{{0}}}};
+    VkRenderingInfo ri = {VK_STRUCTURE_TYPE_RENDERING_INFO, 0, 0, {{0, 0}, {w, h}}, 1, 0, 1, &ca, 0, 0};
+    vkCmdBeginRendering(c->cb, &ri);
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dz.pipe[fi]);
+    vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_GRAPHICS, g_dz.pl, 0, 1, &ds, 0, 0);
+    VkViewport vp = {0, 0, (float)w, (float)h, 0, 1}; VkRect2D sc = {{0, 0}, {w, h}};
+    vkCmdSetViewport(c->cb, 0, 1, &vp); vkCmdSetScissor(c->cb, 0, 1, &sc);
+    vkCmdDraw(c->cb, 3, 1, 0, 0);
+    vkCmdEndRendering(c->cb);
+    c->pipe_bound = 0; c->have_viewport = c->have_scissor = 0;
+    return 1;
+}
+static int dz_scratch(UdrCtx *c, u32 key, int fi, u32 w, u32 h) {   /* verify only: a colour image of the destination format (index, -1 = none) */
+    for (u32 i = 0; i < g_dz.nscr; i++) if (g_dz.scr[i].key == key && g_dz.scr[i].w == w && g_dz.scr[i].h == h) return (int)i;
+    if (g_dz.nscr >= 24) return -1;
+    u32 i = g_dz.nscr; VkResult r; VkFormat cf = fi ? VK_FORMAT_R16_UNORM : VK_FORMAT_R32_SFLOAT;
+    VkImageCreateInfo ici; m_zero(&ici, sizeof ici); ici.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO; ici.imageType = VK_IMAGE_TYPE_2D; ici.format = cf; ici.extent.width = w; ici.extent.height = h; ici.extent.depth = 1;
+    ici.mipLevels = 1; ici.arrayLayers = 1; ici.samples = VK_SAMPLE_COUNT_1_BIT; ici.tiling = VK_IMAGE_TILING_OPTIMAL; ici.usage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+    ici.sharingMode = VK_SHARING_MODE_EXCLUSIVE; ici.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    if ((r = vkCreateImage(c->dev, &ici, 0, &g_dz.scr[i].img))) return -1;
+    VkMemoryRequirements mr; vkGetImageMemoryRequirements(c->dev, g_dz.scr[i].img, &mr); int ty = mem_type(c, mr.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT); if (ty < 0) ty = mem_type(c, mr.memoryTypeBits, 0);
+    VkMemoryAllocateInfo mai = {VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, 0, mr.size, (u32)ty};
+    if (ty < 0 || sim_alloc(c, &mai, &g_dz.scr[i].mem)) return -1;
+    vkBindImageMemory(c->dev, g_dz.scr[i].img, g_dz.scr[i].mem, 0);
+    VkImageViewCreateInfo vci; m_zero(&vci, sizeof vci); vci.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO; vci.image = g_dz.scr[i].img; vci.viewType = VK_IMAGE_VIEW_TYPE_2D; vci.format = cf;
+    vci.subresourceRange.aspectMask = VK_IMAGE_ASPECT_COLOR_BIT; vci.subresourceRange.levelCount = 1; vci.subresourceRange.layerCount = 1;
+    if (vkCreateImageView(c->dev, &vci, 0, &g_dz.scr[i].view)) return -1;
+    VkImageMemoryBarrier ib = {VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER, 0, 0, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        g_dz.scr[i].img, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}};
+    vkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, 0, 0, 0, 1, &ib);
+    g_dz.scr[i].key = key; g_dz.scr[i].w = w; g_dz.scr[i].h = h; g_dz.nscr++; return (int)i;
+}
+static int dz_cmp(UdrCtx *c, VkImageView va, VkImageView vb, u32 w, u32 h, u32 idx) {
+    if (c->dsets_in_pool >= 4000) return 0;
+    VkDescriptorSet ds; VkDescriptorSetAllocateInfo ai = {VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, 0, c->dpool, 1, &g_dz.cdsl};
+    if (vkAllocateDescriptorSets(c->dev, &ai, &ds)) return 0;
+    c->dsets_in_pool++; c->st.descriptor_sets++;
+    VkDescriptorImageInfo ia = {g_dz.smp, va, VK_IMAGE_LAYOUT_GENERAL}, ib = {g_dz.smp, vb, VK_IMAGE_LAYOUT_GENERAL}; VkDescriptorBufferInfo bi = {g_dz.cbuf, 0, VK_WHOLE_SIZE};
+    VkWriteDescriptorSet wd[3] = {{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, ds, 0, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ia, 0, 0}, {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, ds, 1, 0, 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &ib, 0, 0},
+        {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, 0, ds, 2, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 0, &bi, 0}};
+    vkUpdateDescriptorSets(c->dev, 3, wd, 0, 0);
+    u32 pc[3] = {w, h, idx};
+    vkCmdBindPipeline(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dz.cpipe);
+    vkCmdBindDescriptorSets(c->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_dz.cpl, 0, 1, &ds, 0, 0);
+    vkCmdPushConstants(c->cb, g_dz.cpl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
+    vkCmdDispatch(c->cb, (w + 7) / 8, (h + 7) / 8, 1);
+    full_barrier(c); c->pipe_bound = 0;
+    return 1;
+}
+static void op_image_to_buffer(UdrCtx *c, const UdrImageToBuffer *a);
+static void op_buffer_to_image(UdrCtx *c, const UdrImageToBuffer *a);
+static int dz_pair(UdrCtx *c, const u8 *self, const UdrImageToBuffer *a, const u8 *p, const u8 *e) {   /* at IMAGE_TO_BUFFER: 1 = the record is skipped (the pass runs at its partner) */
+    g_dz.partner = 0;
+    if (c->in_pass) return 0;
+    Res *s = res_get(c, a->image, R_IMAGE), *sb = res_get(c, a->buffer, R_BUFFER);
+    if (!s || !sb || !(s->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) return 0;   /* colour image -> buffer: not ours */
+    const UdrImageToBuffer *b = 0; const u8 *bp = 0;
+    while (p + 8 <= e) { const UdrRec *rec = (const UdrRec *)p; u32 len = rec->size; if (len < 8 || (len & 3) || p + len > e) break;
+        if (rec->op == UDR_OP_BARRIER || rec->op == UDR_OP_NOP) { p += len; continue; }
+        if (rec->op == UDR_OP_BUFFER_TO_IMAGE && len >= 8 + sizeof(UdrImageToBuffer)) { b = (const UdrImageToBuffer *)(p + 8); bp = p; }
+        break; }
+    if (!b || b->buffer != a->buffer || b->offset != a->offset || b->w != a->w || b->h != a->h || b->row_texels != a->row_texels) { udr_dz_n[1]++; return 0; }
+    Res *d = res_get(c, b->image, R_IMAGE);
+    if (!d || (d->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) { udr_dz_n[1]++; return 0; }
+    int fi = dz_fi(s, d); if (fi < 0) { udr_dz_n[2]++; return 0; }
+    u64 tb = fi ? 2 : 4;
+    if (a->mip || b->mip || a->layer >= s->layers || b->layer >= d->layers || !a->w || !a->h || a->w > s->w || a->h > s->h || a->w > d->w || a->h > d->h || a->row_texels < a->w
+        || a->offset + ((u64)a->row_texels * (a->h - 1) + a->w) * tb > sb->size || !(d->usage & UDR_USE_COLOR) || !(s->vku & VK_IMAGE_USAGE_SAMPLED_BIT) || !(d->vku & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT)
+        || (udr_dz == 2 && !(d->vku & VK_IMAGE_USAGE_SAMPLED_BIT))) { udr_dz_n[3]++; return 0; }
+    (void)self; g_dz.partner = bp; g_dz.src = *a;
+    return udr_dz == 1;
+}
+static void dz_sb(UdrCtx *c, Res *s, Res *d) {   /* scoped barriers (accepted set): as sb_xfer does for the old pair - the old full barrier when the pass depends on an access the replaced barriers left unordered; then the two accesses with their real stages */
+    if (!c->sb_on) return;
+    if (c->sb_seg != c->sb_fseg && (sb_conf(c, s, 0, 0, ~0ull, c->sb_seg) || sb_conf(c, d, 1, 0, ~0ull, c->sb_seg))) { full_barrier(c); c->st.barriers_auto++; SBN(c, SB_CU_OP); }
+    sb_mark(c, s, 0, 0, ~0ull, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT); sb_mark(c, d, 1, 0, ~0ull, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
+}
+static void dz_exec(UdrCtx *c, const UdrImageToBuffer *b) {   /* at the partner BUFFER_TO_IMAGE */
+    UdrImageToBuffer a = g_dz.src; g_dz.partner = 0;
+    Res *s = res_get(c, a.image, R_IMAGE), *d = res_get(c, b->image, R_IMAGE); int fi = s && d ? dz_fi(s, d) : -1;
+    if (udr_dz == 2) {   /* verify: the old route as it is, then pass -> scratch, compare with the destination */
+        op_buffer_to_image(c, b);
+        int si = -1;
+        if (fi < 0 || c->in_pass || !c->recording || !dz_init(c) || (si = dz_scratch(c, (u32)fi, fi, a.w, a.h)) < 0) { udr_dz_n[7]++; return; }
+        full_barrier(c);
+        if (!dz_pass(c, s, 0, a.layer, g_dz.scr[si].view, a.w, a.h, fi)) { udr_dz_n[7]++; return; }
+        int ci = -1;
+        if (!g_dz.ctl[fi]) { g_dz.ctl[fi] = 1; ci = dz_scratch(c, 0x100u + (u32)fi, fi, a.w, a.h);
+            if (ci >= 0) { VkClearColorValue cv; m_zero(&cv, sizeof cv); cv.float32[0] = 0.123f; VkImageSubresourceRange sr = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1}; vkCmdClearColorImage(c->cb, g_dz.scr[ci].img, VK_IMAGE_LAYOUT_GENERAL, &cv, 1, &sr); } }
+        full_barrier(c);
+        if (!dz_cmp(c, g_dz.scr[si].view, image_view(c, d, 0, 1, b->layer, 1, 0, 0, 0), a.w, a.h, (u32)fi)) { udr_dz_n[7]++; return; }
+        udr_dz_n[5 + fi]++; udr_dz_n[8 + fi] += (u64)a.w * a.h;
+        if (ci >= 0 && dz_cmp(c, g_dz.scr[si].view, g_dz.scr[ci].view, a.w, a.h, 2u + (u32)fi)) udr_dz_n[10 + fi] += (u64)a.w * a.h;
+        return; }
+    if (fi < 0 || c->in_pass || !begin(c) || !dz_init(c) || (dz_sb(c, s, d), 0) || !dz_pass(c, s, 0, a.layer, image_view(c, d, 0, 1, b->layer, 1, 0, 1, 0), a.w, a.h, fi)) {   /* not possible: the old pair, here */
+        udr_dz_n[4]++; if (c->in_pass) { fail(c, "BUFFER_TO_IMAGE inside a pass", 0, b->image); return; }
+        op_image_to_buffer(c, &a); if (c->recording) full_barrier(c); op_buffer_to_image(c, b); return; }
+    check_read(c, a.image, s, UDR_OP_IMAGE_TO_BUFFER, 0);
+    mark_write(c, d, UDR_OP_BUFFER_TO_IMAGE, 0);
+    udr_dz_n[0]++;
+}
+
 /* ---------------------------------------------------------------- record loop */
 #define NEED(T) if (len < 8 + sizeof(T)) { fail(c, "record too short", 0, rec->op); break; }
 int udr_mk_split = 1; unsigned long long udr_mk_stat[4];   /* n280 MKSPLIT (set by the loader): 0 markers, 1 found a command buffer recording (records after the FLUSH), 2 split submits, 3 deferred to a pass end */
 int udr_opprof_on; unsigned long long udr_opprof_t[128], udr_opprof_n[128];   /* w50 (--ngf-udr-opprof, dev): cycles from one IR record to the next, by op (backend thread only) */
 udr_u64 udr_execute(UdrCtx *c, const void *ir, udr_u64 bytes) {
     const u8 *p = (const u8 *)ir, *e = p + bytes; unsigned long long w50_t = 0; int w50_op = -1;
+    g_dz.partner = 0;   /* n411 PERF: a pair never spans two batches */
     if (bytes >= 8 && p[0] == 'U' && p[1] == 'D' && p[2] == 'R' && p[3] == 'I' && p[4] == 'R' && p[5] == '0' && p[6] == '0' && p[7] == '1') p += 8;
     while (p + 8 <= e) {
         const UdrRec *rec = (const UdrRec *)p; u32 len = rec->size;
         if (len < 8 || (len & 3) || p + len > e) { fail(c, "malformed record", 0, (u64)(p - (const u8 *)ir)); break; }
         const u8 *pl = p + 8; u64 plen = len - 8;
         if (udr_opprof_on) { unsigned long long w50_n = __builtin_ia32_rdtsc(); if (w50_op >= 0) { udr_opprof_t[w50_op] += w50_n - w50_t; udr_opprof_n[w50_op]++; } w50_t = w50_n; w50_op = (int)(rec->op & 127); }
+        int pfw_ = udr_ev && (rec->op == UDR_OP_READBACK || rec->op == UDR_OP_FLUSH || rec->op == UDR_OP_MARKER || rec->op == UDR_OP_READBACK_BUFFER || rec->op == UDR_OP_PRESENT); if (pfw_) udr_ev(40, rec->op, 0);   /* n409 PERF */
         c->cmd++; c->st.records++;
         if (udr_gpucat) { u32 op_ = rec->op, k_ = 0xFF;   /* w50 GPUCAT */
             if (op_ == UDR_OP_BEGIN_PASS) k_ = 1; else if (op_ == UDR_OP_END_PASS) k_ = 0; else if (c->in_pass) k_ = 0xFF;
@@ -2014,6 +2354,12 @@ udr_u64 udr_execute(UdrCtx *c, const void *ir, udr_u64 bytes) {
             else if (op_ == UDR_OP_BUFFER_COPY) k_ = 3; else if (op_ == UDR_OP_IMAGE_COPY || op_ == UDR_OP_IMAGE_TO_BUFFER || op_ == UDR_OP_BUFFER_TO_IMAGE) k_ = 7;
             else if (op_ == UDR_OP_BUFFER_FILL || op_ == UDR_OP_IMAGE_CLEAR) k_ = 4; else if (op_ == UDR_OP_DISPATCH) k_ = 5;
             else if (op_ == UDR_OP_READBACK || op_ == UDR_OP_READBACK_BUFFER || op_ == UDR_OP_COPY_TO_HOST || op_ == UDR_OP_PRESENT) k_ = 6;
+            if (k_ == 7 && !c->in_pass) { u32 cl_ = 0; u64 tx_ = 0; Res *ri_ = 0;   /* n409 PERF: copy sub-kind */
+                if (op_ == UDR_OP_IMAGE_COPY && plen >= sizeof(UdrImageCopy)) { const UdrImageCopy *a_ = (const UdrImageCopy *)pl; ri_ = res_get(c, a_->src, R_IMAGE); Res *rd_ = res_get(c, a_->dst, R_IMAGE); tx_ = (u64)a_->w * a_->h;
+                    cl_ = ((ri_ && (ri_->aspect & VK_IMAGE_ASPECT_DEPTH_BIT)) || (rd_ && (rd_->aspect & VK_IMAGE_ASPECT_DEPTH_BIT))) ? 1 : 0; }
+                else if (op_ != UDR_OP_IMAGE_COPY && plen >= sizeof(UdrImageToBuffer)) { const UdrImageToBuffer *a_ = (const UdrImageToBuffer *)pl; ri_ = res_get(c, a_->image, R_IMAGE); tx_ = (u64)a_->w * a_->h;
+                    int dp_ = ri_ && (ri_->aspect & VK_IMAGE_ASPECT_DEPTH_BIT); cl_ = op_ == UDR_OP_IMAGE_TO_BUFFER ? (dp_ ? 2 : 4) : (dp_ ? 3 : 5); }
+                u32 sz_ = tx_ >= 4000000 ? 0 : tx_ >= 1500000 ? 1 : tx_ >= 300000 ? 2 : 3; k_ = 8 + cl_ * 4 + sz_; if (udr_opprof_on) udr_pfc_n[cl_ * 4 + sz_]++; }
             if (k_ != 0xFF && k_ != 1) gpc_mark(c, k_); }
         if (c->up_pend && rec->op != UDR_OP_BUFFER_WRITE && rec->op != UDR_OP_NOP) up_flush(c);   /* w47 S7 (dev, off: never pending) */
         if (c->gd_nwg && rec->op != UDR_OP_COPY_TO_HOST && rec->op != UDR_OP_NOP) gd_flush(c);   /* w47 gd2: queued compare pieces before any other op */
@@ -2052,8 +2398,8 @@ udr_u64 udr_execute(UdrCtx *c, const void *ir, udr_u64 bytes) {
         case UDR_OP_BUFFER_COPY: NEED(UdrBufferCopy) op_buffer_copy(c, (const UdrBufferCopy *)pl); break;
         case UDR_OP_IMAGE_COPY: NEED(UdrImageCopy) op_image_copy(c, (const UdrImageCopy *)pl); break;
         case UDR_OP_IMAGE_CLEAR: NEED(UdrImageClear) op_image_clear(c, (const UdrImageClear *)pl); break;
-        case UDR_OP_IMAGE_TO_BUFFER: NEED(UdrImageToBuffer) op_image_to_buffer(c, (const UdrImageToBuffer *)pl); break;
-        case UDR_OP_BUFFER_TO_IMAGE: NEED(UdrImageToBuffer) op_buffer_to_image(c, (const UdrImageToBuffer *)pl); break;
+        case UDR_OP_IMAGE_TO_BUFFER: NEED(UdrImageToBuffer) if (udr_dz && dz_pair(c, p, (const UdrImageToBuffer *)pl, p + len, e)) break;   /* n411 PERF (0x7fa): done at the partner record */ op_image_to_buffer(c, (const UdrImageToBuffer *)pl); break;
+        case UDR_OP_BUFFER_TO_IMAGE: NEED(UdrImageToBuffer) if (udr_dz && g_dz.partner == p) { dz_exec(c, (const UdrImageToBuffer *)pl); break; }   /* n411 PERF */ op_buffer_to_image(c, (const UdrImageToBuffer *)pl); break;
         case UDR_OP_BEGIN_PASS: NEED(UdrBeginPass) op_begin_pass(c, (const UdrBeginPass *)pl); break;
         case UDR_OP_END_PASS: if (!c->in_pass) fail(c, "END_PASS without a pass", 0, c->cmd); end_pass_if_open(c);
             if (c->mk_after_pass) { c->mk_after_pass = 0; if (c->recording && c->mk_has) { udr_mk_stat[2]++; if (c->async) submit_async(c, 0); else submit_wait(c); } }   /* n280 MKSPLIT: deferred to the pass end */
@@ -2101,6 +2447,7 @@ udr_u64 udr_execute(UdrCtx *c, const void *ir, udr_u64 bytes) {
         case UDR_OP_FLUSH: if (c->async) submit_async(c, 0); else submit_wait(c); break;   /* w46_2 */
         default: fail(c, "unknown record", 0, rec->op); break;
         }
+        if (pfw_) udr_ev(41, rec->op, 0);   /* n409 PERF */
         p += len;
     }
     if (udr_opprof_on && w50_op >= 0) { udr_opprof_t[w50_op] += __builtin_ia32_rdtsc() - w50_t; udr_opprof_n[w50_op]++; }
@@ -2276,6 +2623,10 @@ UdrCtx *udr_create(const UdrHost *host, const UdrConfig *cfg) {
     want.features.depthBounds = have.features.depthBounds; c->depth_bounds_ok = have.features.depthBounds != 0; c->ids.depth_bounds = c->depth_bounds_ok;   /* NGF C3: the PS4's DB depth bounds test (dynamic min / max) */   /* the PS4's polygon offset clamp */
     want.features.tessellationShader = have.features.tessellationShader; c->tess_ok = have.features.tessellationShader != 0; c->ids.tess = c->tess_ok;   /* w60_190: native tessellation (detected, reported) */
     want.features.geometryShader = have.features.geometryShader; c->gs_ok = have.features.geometryShader != 0; c->ids.gs = c->gs_ok;   /* w60_214: native geometry stage (detected, reported) */
+    if (have.features.sparseBinding && have.features.sparseResidencyBuffer) {   /* n615: detected, never required */
+        u32 nq = 16; VkQueueFamilyProperties qp[16]; vkGetPhysicalDeviceQueueFamilyProperties(c->pd, &nq, qp);
+        if (c->qfam < nq && (qp[c->qfam].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT)) { want.features.sparseBinding = VK_TRUE; want.features.sparseResidencyBuffer = VK_TRUE; c->sparse_ok = 1; } }
+    logs(c, c->sparse_ok ? "udr: n615 sparse buffers supported (the kept region can grow at run time)\n" : "udr: n615 no sparse buffer support (the kept region has its full size from the start)\n");
     { VkPhysicalDeviceProperties gp; vkGetPhysicalDeviceProperties(c->pd, &gp); c->gs_maxv = gp.limits.maxGeometryOutputVertices; c->gs_maxc = gp.limits.maxGeometryOutputComponents; c->gs_maxtot = gp.limits.maxGeometryTotalOutputComponents;
       if (!c->gs_ok) c->gs_maxv = c->gs_maxc = c->gs_maxtot = 0; c->ids.gs_maxv = c->gs_maxv; c->ids.gs_maxc = c->gs_maxc; c->ids.gs_maxtot = c->gs_maxtot; }
     logs(c, c->gs_ok ? "udr: geometryShader supported (native geometry stage available)\n" : "udr: geometryShader NOT supported by this GPU / driver - geometry-shader effects (fur, fibres) cannot be drawn natively\n");
@@ -2400,7 +2751,7 @@ int udr_marker_gpu_ns(const UdrCtx *c, udr_u32 tag, udr_u64 *ns) {   /* w60_248 
     if (!c || !c->ts_ok) return -1; u32 i = tag & 255; if (!tag || __atomic_load_n(&c->mk_gns[i].tag, __ATOMIC_ACQUIRE) != tag) return 0;
     u64 v = c->mk_gns[i].ns; if (__atomic_load_n(&c->mk_gns[i].tag, __ATOMIC_ACQUIRE) != tag || v == ~0ull) return 0; *ns = v; return 1; }   /* w60_195 (any thread) */
 const UdrStats *udr_stats(const UdrCtx *c) {
-    UdrStats *st = (UdrStats *)&c->st; st->pool_bytes = st->pool_used = 0; st->stage_bytes = c->stage_size;
+    UdrStats *st = (UdrStats *)&c->st; st->pool_bytes = st->pool_used = 0; st->stage_bytes = c->stage_size; st->mf_on = c->mf_off ? 0 : 1;
     for (u32 i = 0; i < c->nmpool; i++) { u64 f = 0; for (u32 j = 0; j < c->mpool[i].nfr; j++) f += c->mpool[i].fr[j].size; st->pool_bytes += c->mpool[i].size; st->pool_used += c->mpool[i].used - f; }
     st->live_images = st->live_image_bytes = st->live_buffers = st->live_buffer_bytes = 0;
     for (u32 i = 0; i < c->nres; i++) {

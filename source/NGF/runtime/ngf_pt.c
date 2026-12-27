@@ -94,8 +94,9 @@ static void pt_reset(void) {   /* nm_reset (window start, under c5_lock): decide
 static int nm_pt_room(u64 s0, u64 s1) {   /* under c5_lock: every missing span of s0..s1 can be placed (nothing is taken here) */
     u64 miss = 0; for (u64 si = s0; si <= s1; si++) if (nm_slot(si, 0) < 0) miss++;
     if (!miss) return 1;
+    nm_map_need(miss);
     if (g_nm_nspan + miss >= NM_MAP_N / 2) return 0;
-    u64 top = (g_c5_perm + NM_SPAN - 1) & ~(u64)(NM_SPAN - 1), room = top >= C5_PERMR ? 0 : (C5_PERMR - top) >> NM_SH;
+    u64 top = (g_c5_perm + NM_SPAN - 1) & ~(u64)(NM_SPAN - 1), lim = nm_toplim(), room = top >= lim ? 0 : (lim - top) >> NM_SH;
     if (miss <= room) return 1;
     if (g_ngf_mem_capfix) nr_retire_poll_l(NR_SPAN_SLOT, ~0u);   /* w60_257: completed SPAN_SLOT items count as ready here too */
     u32 d = udr_marker_done(g_nr_vk); u64 rdy = 0;
@@ -107,7 +108,7 @@ static void nm_pt_alloc(u64 s0, u64 s1, u64 *so) {   /* under c5_lock, after nm_
         if (k >= 0) { so[si - s0] = g_nm_so[k]; g_nm_su[k] = g_c5_ep; g_nm_sx[k] = g_nm_xser + 1; continue; }
         int m = nm_slot(si, 1); u64 at = nm_fr_take1(~0ull); nm_cd_place(at == ~0ull ? (g_c5_perm + NM_SPAN - 1) & ~(u64)(NM_SPAN - 1) : at, si, at == ~0ull);   /* a ready retired slot first (fence rule), else the top */
         if (at == ~0ull) { at = (g_c5_perm + NM_SPAN - 1) & ~(u64)(NM_SPAN - 1); g_c5_perm = at + NM_SPAN; }
-        g_nm_sk[m] = si + 1; g_nm_so[m] = at; g_nm_su[m] = g_c5_ep; g_nm_sx[m] = g_nm_xser + 1; g_nm_sw[m] = g_nm_swb[m] = g_nm_swf[m] = 0; g_nm_sfl[m] = 0; g_nm_spq[m] = 0; g_nm_nspan++; nm_cnt(NM_SPANS, 1);
+        g_nm_sk[m] = si + 1; g_nm_so[m] = at; g_nm_su[m] = g_c5_ep; g_nm_sx[m] = g_nm_xser + 1; g_nm_sw[m] = g_nm_swb[m] = g_nm_swf[m] = 0; g_nm_sfl[m] = 0; g_nm_spq[m] = 0; g_nm_sg[m] = ++g_nm_sgc; g_nm_nspan++; nm_cnt(NM_SPANS, 1);
         so[si - s0] = at; }
     g_c5_ring_used = g_c5_perm + g_c5_bktop + (g_c5_vh - g_c5_vt); if (g_c5_ring_used > g_c5_ring_peak) g_c5_ring_peak = g_c5_ring_used;
 }
@@ -138,10 +139,10 @@ static int nm_bind_pt(u64 a, u64 n, int wr, u64 *so, u32 *nsp, int *ovp) {
     u64 b4 = (n + 3) & ~3ull, e = a + b4, s0 = a >> NM_SH, s1 = (e - 1) >> NM_SH;
     if (s1 - s0 + 1 > PT_MAXS) { nm_cnt(NM_PTFAIL, 1); return 0; }
     u64 pls[NM_PC_N], phs[NM_PC_N], *pl = pls, *ph = phs; u32 np = 0, pcap = NM_PC_N;
-    if (g_w50_ptf && !wr && !g_w50_rmq) {   /* w50 PTFAST (--ngf-mem-ptfast, dev, OFF): the read-only "touches no GPU-written range" answer read without c5_lock
+    if (g_w50_ptf && !wr && !g_w50_rmq && !g_ow_r3q) {   /* w50 PTFAST (--ngf-mem-ptfast, dev, OFF): the read-only "touches no GPU-written range" answer read without c5_lock
                                  (c5_lock sequence even and unchanged across the binary search = the same answer the locked read gives) */
         u32 q1 = __atomic_load_n(&g_c5_sq, __ATOMIC_ACQUIRE);
-        if (!(q1 & 1)) { u32 niv = __atomic_load_n(&g_nm_niv, __ATOMIC_RELAXED); if (niv > NM_IV_BIG) niv = NM_IV_BIG;
+        if (!(q1 & 1)) { u32 niv = __atomic_load_n(&g_nm_niv, __ATOMIC_RELAXED); { u32 c_ = __atomic_load_n(&g_nm_ivc, __ATOMIC_RELAXED); if (niv > c_) niv = c_; }
             u32 lo = 0, hi = niv; while (lo < hi) { u32 m = (lo + hi) / 2; if (__atomic_load_n(&g_nm_ivh[m], __ATOMIC_RELAXED) > a) hi = m; else lo = m + 1; }
             int ov0 = lo < niv && __atomic_load_n(&g_nm_ivl[lo], __ATOMIC_RELAXED) < e;
             __atomic_thread_fence(__ATOMIC_ACQUIRE);
@@ -149,12 +150,16 @@ static int nm_bind_pt(u64 a, u64 n, int wr, u64 *so, u32 *nsp, int *ovp) {
     u64 tb_ = g_w50_sp ? __builtin_ia32_rdtsc() : 0; if (g_w50_sp) g_w50_bpt[6]++;
     c5_lock(); W50_BP(0)
     u32 f = nm_iv_first(a); int ov = f < g_nm_niv && g_nm_ivl[f] < e;
-    if (!wr && !ov && !g_w50_rmq) { c5_unlock(); return 0; }
+    if (!wr && !ov && !g_w50_rmq && !g_ow_r3q) { c5_unlock(); return 0; }
     if (g_ngf_mem_capdiag) { u64 ms = 0; for (u64 si = s0; si <= s1; si++) if (nm_slot(si, 0) < 0) ms++; g_nm_cdba = a; g_nm_cdmiss = ms;   /* w60_255 capdiag: the ask */
         if (ms) { g_nm_cdask[ms == 1 ? 0 : ms <= 4 ? 1 : ms <= 16 ? 2 : ms <= 64 ? 3 : ms <= 256 ? 4 : 5]++; nm_cd_ev(6, ms, a, b4 | ((u64)(wr != 0) << 63)); } }
     W50_BP(1)
     int phit = g_w50_ptc && !g_ngf_mem_capdiag && w50_ptc_get(s0, s1, so);   /* n195 PTCACHE */
     int ok = phit ? 1 : nm_pt_room(s0, s1);
+    if (!ok && g_ngf_p1cr) {   /* n640 GROW FIRST (see nm_pressure) */
+        c5_unlock(); while (!ok && nm_grow()) { c5_lock(); ok = nm_pt_room(s0, s1); c5_unlock(); }
+        c5_lock(); ok = ok || nm_pt_room(s0, s1);
+        f = nm_iv_first(a); ov = f < g_nm_niv && g_nm_ivl[f] < e; }
     if (!ok && g_ngf_p1cr) {   /* the w60_242 R8 pressure release, then the same room check */
         u64 cdt0 = plat_ticks();   /* w60_255 capdiag */
         nm_cnt(NM_PRESS, 1); c5_unlock();
@@ -164,6 +169,7 @@ static int nm_bind_pt(u64 a, u64 n, int wr, u64 *so, u32 *nsp, int *ovp) {
         ok = nm_pt_room(s0, s1);
         if (!ok && nm_fr_pending()) { c5_unlock(); int okw = 0; for (int w = 0; w < 200 && !okw; w++) { plat_sleep_ms(1); c5_lock(); okw = !nm_fr_pending(); c5_unlock(); }
             if (!okw) nm_cnt(NM_RWTO, 1); c5_lock(); ok = nm_pt_room(s0, s1); }
+        while (!ok) { c5_unlock(); int g = nm_grow_need(); c5_lock(); if (!g) break; ok = nm_pt_room(s0, s1); }   /* n642 (see nm_pressure) */
         if (ok) nm_cnt(NM_PRESSOK, 1);
         g_w47_prt += plat_ticks() - cdt0;   /* w47 F1c (count) */
         if (g_ngf_mem_capdiag) { u64 dt = plat_ticks() - cdt0; g_nm_cdpr_n++; g_nm_cdpr_tk += dt; if (dt > g_nm_cdpr_mx) g_nm_cdpr_mx = dt; }
@@ -171,6 +177,10 @@ static int nm_bind_pt(u64 a, u64 n, int wr, u64 *so, u32 *nsp, int *ovp) {
     if (!ok) { nm_fl_note(b4, wr); c5_unlock(); nm_cnt(NM_CONF, 1); nm_cnt(NM_PTFAIL, 1); if (ov) nm_cnt(NM_OVLF, 1); *ovp = ov; return 0; }
     if (!phit) { nm_pt_alloc(s0, s1, so); if (g_w50_ptc) w50_ptc_put(s0, s1, so); }   /* n195 PTCACHE: stored after the allocation (all spans now exist, marks set) */
     W50_BP(2)
+    if (g_ow_r3q && !wr && !ov) {   /* n486 R3: the independent page store (no RMIR function) */
+        if (!r3_pages(a, e, s0, so)) { c5_unlock(); return 0; }
+        c5_unlock(); r3_emit(); nm_cnt(NM_BR, 1); nm_cnt(NM_PTSP, s1 - s0 + 1); if (s1 - s0 + 1 > g_pt_hw_spans) g_pt_hw_spans = s1 - s0 + 1;
+        *nsp = (u32)(s1 - s0 + 1); return 1; }
     if (g_w50_rmq && !wr && !ov) {   /* w50 RMIR: VALID pages are not uploaded again */
         if (g_w50_sp) g_w50_bpt[7]++;
         if (!w50_rm_pages(a, e, s0, so)) { c5_unlock(); g_w50_rmun = 0; return 0; }
@@ -196,9 +206,10 @@ static int nm_bind_pt(u64 a, u64 n, int wr, u64 *so, u32 *nsp, int *ovp) {
                     if (g_w50_upv >= 2) { dup = 0; __atomic_add_fetch(&g_w50_upvn[3], 1, __ATOMIC_RELAXED); } } } }
         if (dup) np = 0; }
     if (wr && !nm_iv_add(a, e)) { c5_unlock(); if (pl != pls) free(pl); nm_cnt(NM_IVF, 1); if (ov) nm_cnt(NM_OVLF, 1); *ovp = ov; return 0; }
+    if (wr) ow_claim(a, e);   /* n480 */
     if (wr) nm_w50_shseed(a, e);   /* w50 CPUWORDS (dev): seed the shadows (under c5_lock; the pages are read only) */
     if (wr && g_ngf_mem_evict) { u32 tg = g_nm_xser + 1; for (u64 si = s0; si <= s1; si++) { int k = nm_slot(si, 0); if (k >= 0) g_nm_sw[k] = tg; } }
-    if (wr && (g_ngf_mem_ramchk || g_ngf_mem_wt)) { if (g_nm_nwf < NM_WF_N) { g_nm_wfl[g_nm_nwf] = a; g_nm_wfh[g_nm_nwf] = e; g_nm_nwf++; } else g_nm_wfovf = 1; }
+    if (wr && (g_ngf_mem_ramchk || g_ngf_mem_wt)) { if (nm_wf_room()) { g_nm_wfl[g_nm_nwf] = a; g_nm_wfh[g_nm_nwf] = e; g_nm_nwf++; } else g_nm_wfovf = 1; }
     if (!dup) { g_nm_dd[hd].base = a; g_nm_dd[hd].bytes = b4; g_nm_dd[hd].ep = NM_DDKEY(); g_nm_dd[hd].h = uph; g_nm_dd[hd].xs = g_nm_xser; }
     if (!dup && g_ngf_mem_capdiag) nm_cd_ev(10, s1 - s0 + 1, a, b4 | ((u64)(wr != 0) << 63) | ((u64)(ov != 0) << 62));   /* w60_258 capdiag: a span-served binding (spans, address, bytes | wr << 63 | overlaps GPU-written << 62); once per (address, bytes, epoch) */
     c5_unlock();
@@ -285,6 +296,7 @@ static void w46_bfw_note(NgfX *X, u64 a, u64 n, const u64 *so, u32 ns) {
         say("\n"); }
 }
 #define W50_PP(k) if (g_w50_sp) { u64 t1_ = __builtin_ia32_rdtsc(); g_w50_spt[k] += t1_ - tp_; tp_ = t1_; }   /* n194 PTPROF (with --ngf-diag-subprof, dev): parts of one record's span table */
+/* REGRESSION GUARD D1a: square dust / wrong streamed textures. Cause: GPU-written read source above 16 MB marked and the whole pool copy refused. Fixed: n307/n309. Check lodge_cut before changing this (guards.py). */
 static void nm_pt_rec(NgfX *X) {
     u64 tp_ = g_w50_sp ? __builtin_ia32_rdtsc() : 0; if (g_w50_sp) { g_w50_spt[24]++; g_w50_spt[25] += X->nb; }
     u32 *t = g_pt_tab; h_memset(t, 0, PT_HDR_W * 4); u32 nw = PT_HDR_W; int anyb = 0, drop = 0; u32 bj = ~0u; X->bf = 0;   /* w46_m9_28 */
@@ -297,10 +309,12 @@ static void nm_pt_rec(NgfX *X) {
         if (g_pt_bwx) g_pt_bwx[i] = 0;
         if (!a) { if (b->binding == G2S_BIAS_BINDING && b->type == UDR_BIND_STORAGE_BUFFER) bj = j; else if (g_c5_bbz && g_c5_bbz[i] && b->binding < G2S_BIAS_BINDING) { t[b->binding] = g_c5_bbz[i]; anyb = 1; } continue; }   /* w50 CONTAIN: a copy-relative byte bias (P1b header word) */
         u64 nd = g_nm_bl[i] & 0x7FFFFFFFu; int wr = (g_nm_bl[i] >> 31) != 0; int bov = 0; u32 ns = 0;
+        g_ow_X = X; g_ow_nd = nd; if (!wr && ow_on() && w10_gpuw(a)) ow_path(6, nd);   /* n480 */
         if (g_w50_rok && !wr && nd <= 65536 && g_c5_bsrc && g_c5_bsrc[i]) {   /* w50 ROKEEP (dev, OFF): the record-time copy holds the bytes the game wrote around the draw call */
             W50_PP(16); u64 o_; c5_lock(); int gw = w47_wr_find(a, nd, &o_); c5_unlock(); W50_PP(17);
             if (!gw) { g_w50_rokn[0]++; if (g_c5_bbz && g_c5_bbz[i] && b->binding < G2S_BIAS_BINDING) { t[b->binding] = g_c5_bbz[i]; anyb = 1; } continue; }
             g_w50_rokn[1]++; }
+        int r3w_ = 0; if (g_r3_vf) { g_r3_curk = g_w50_curk; if (wr) { c5_lock(); r3w_ = w47_wk_gpuw_l(a, nd) ? 1 : 2; c5_unlock(); } }   /* n492: GPU-owned before this write binding? */
         nm_cnt(NM_SUBB, 1);
 #ifndef NMH_SRC   /* w46_m9_5b HOOK: not in the w45 host harness */
         if (g_ngf_stale) w46_stl_bind(0, X->kind, X->ps, X->ep, a, nd, wr);   /* w46_m9_5b HOOK (one line, --ngf-stale, dev, OFF; measurement only): the --ngf-mem-spantab binding path */
@@ -358,10 +372,32 @@ static void nm_pt_rec(NgfX *X) {
                     b->id = g_c5_ring; b->offset = dso_; b->range = b4_; g_c5_bsrc[i] = 0; g_c5_bsrn[i] = 0;   /* contiguous binding, header word 0 (no bias) */
                     __atomic_add_fetch(&g_w50_dgmn[0], 1, __ATOMIC_RELAXED); continue; } }
             n274_skip:;
-            int rmb = !wr && g_w50_rm && g_c5_bsrn && g_c5_bsrn[i] == 0xFFFFFFFFu && !g_c5_bsrc[i];   /* w50 RMIR: not copied at the draw call */
-            g_w50_rmq = rmb; int sv = nm_bind_pt(a, nmap, wr, g_pt_so, &ns, &bov); g_w50_rmq = 0; W50_PP(19); if (g_w50_sp && sv) g_w50_spt[26]++;
+            int ow_st_ = 0; int rmb = !wr && (g_w50_rm || OW_CAP()) && g_c5_bsrn && g_c5_bsrn[i] == 0xFFFFFFFFu && !g_c5_bsrc[i];   /* w50 RMIR: not copied at the draw call */
+            if (rmb && OW_CAP()) {   /* n482 OWNER CAPTURE (R1): by owner, inside the submit call */
+                c5_lock(); int gw_ = w47_wk_gpuw_l(a, nd); c5_unlock(); int st_ = 0;
+                if (!gw_ && (OW_R2() || OW_R3())) { ow_ring_upd(); st_ = !ow_ring(a); if (st_) g_ow_cc[8]++; }   /* n485 R2: static CPU memory -> the span page cache (below, rmq) */
+                if (!gw_ && OW_ORA()) ow_ora(X, i, a, nd);   /* n488 */
+                if (!gw_ && nd > C5_BUF_CAP) { g_ow_cc[10]++; nd = C5_BUF_CAP; }   /* n489: a CPU-owned read stays at the copy cap (the plain path's RAM copy is capped too) */
+                if (!gw_ && !st_) { u64 n4_ = (nd + 3) & ~3ull, so_ = ow_cap_get(a, (u32)nd);
+                    if (so_ != ~0ull) g_ow_cc[3]++;
+                    else { so_ = nsh_rd_ok(a, nd) ? c5_circ_take(n4_) : ~0ull;
+                        if (so_ != ~0ull) { nr_room_wait(nd + 64); UdrBufferWrite bw_; h_memset(&bw_, 0, sizeof bw_); bw_.buffer = g_c5_ring; bw_.offset = so_; bw_.bytes = nd;
+                            nr_emit(UDR_OP_BUFFER_WRITE, &bw_, sizeof bw_, (const void *)a, nd); ow_cap_put(a, (u32)nd, so_); g_ow_cc[1]++; g_ow_cc[2] += nd; ow_ring_upd(); g_ow_cc[ow_ring(a) ? 6 : 7] += nd; } }
+                    if (so_ != ~0ull) { b->id = g_c5_ring; b->offset = so_; b->range = n4_; g_c5_bsrc[i] = 0; g_c5_bsrn[i] = 0; continue; }
+                    g_ow_cc[5]++; nm_cnt(NM_OVB, 1); drop = 1; break; }
+                if (gw_) g_ow_cc[4]++;
+                ow_st_ = st_; }
+            if (rmb && !OW_CAP() && OW_DS() && nd > C5_BUF_CAP) { c5_lock(); int gw_ = w47_wk_gpuw_l(a, nd); c5_unlock(); if (!gw_) { nd = nmap = C5_BUF_CAP; lim_note(LIM_BUFMARK, a, g_nm_bl[i] & 0x7FFFFFFFu, C5_BUF_CAP); } }   /* n492 0x8e6: not GPU-owned at the submit: the old size, noted */
+            g_w50_rmq = rmb && (!OW_CAP() || (ow_st_ && OW_R2())); g_ow_r3q = rmb && ow_st_ && OW_R3(); int sv = nm_bind_pt(a, nmap, wr, g_pt_so, &ns, &bov); g_w50_rmq = 0; g_ow_r3q = 0; W50_PP(19); if (g_w50_sp && sv) g_w50_spt[26]++;
+            if (g_r3_vf && sv) { if (wr) r3w_write(X->kind == 4, a, nmap < nd ? nmap : nd, r3w_ == 1, g_pt_so); else if (rmb && !ow_st_) r3w_read(a, nmap < nd ? nmap : nd, g_pt_so); }   /* n492 */
             if (rmb) __atomic_add_fetch(&g_w50_rmn[sv ? 2 : 3], 1, __ATOMIC_RELAXED);
-            if (rmb && !sv) { nm_cnt(NM_OVB, 1); drop = 1; break; }
+            if (rmb && !sv) {   /* n309 NEVER-DROP (dev candidate, 22 Dec): an RMIR-marked read binding that cannot be served from the mirror is read from game memory NOW (the RMIR meaning: memory as of the submission) into a fresh slice of the circular ring - the n275 NOSNAP mechanism - instead of dropping the whole record; only when even that is impossible the record is dropped (counted as before) */
+                u64 n4_ = (nd + 3) & ~3ull; u64 so_ = nsh_rd_ok(a, nd) ? c5_circ_take(n4_) : ~0ull;
+                if (so_ != ~0ull) { nr_room_wait(nd + 64); UdrBufferWrite bw_; h_memset(&bw_, 0, sizeof bw_); bw_.buffer = g_c5_ring; bw_.offset = so_; bw_.bytes = nd;
+                    nr_emit(UDR_OP_BUFFER_WRITE, &bw_, sizeof bw_, (const void *)a, nd);
+                    { static volatile u32 s_fb; u32 q_ = __atomic_add_fetch(&s_fb, 1, __ATOMIC_RELAXED); if (q_ <= 40 || !(q_ % 200)) { say("  n309 RMIR FALLBACK (RAM now, record kept): n "); say_dec(q_); say(" kind "); say_dec((i64)X->kind); say(" ps/cs "); say_hex(X->ps); say(" base "); say_hex(a); say(" bytes "); say_dec((i64)nd); say(" GPU-written overlap "); say_dec(nm_ovl(a, nd)); say(" flip "); say_dec((i64)X->ep); say("\n"); } }
+                    b->id = g_c5_ring; b->offset = so_; b->range = n4_; g_c5_bsrc[i] = 0; g_c5_bsrn[i] = 0; continue; }
+                nm_cnt(NM_OVB, 1); drop = 1; break; }
             if (!sv && g_pt_wx && nmap > C5_BUF_CAP) { nm_cnt(NM_WXSHR, 1); nmap = C5_BUF_CAP; sv = nm_bind_pt(a, nmap, wr, g_pt_so, &ns, &bov); }   /* does not fit: the old 16 MB */
             if (!sv && b->offset == N275_SENT) {   /* n275 NOSNAP: no snapshot and no span: the bytes from RAM now, into a fresh slice */
                 u64 n4_ = (nd + 3) & ~3ull; u64 so_ = c5_circ_take(n4_); if (so_ == ~0ull || !nsh_rd_ok(a, nd)) { nm_cnt(NM_RSTF, 1); drop = 1; break; }
@@ -413,7 +449,8 @@ static void nm_pt_rec(NgfX *X) {
     W50_PP(21);
     if (!drop && anyb) { u64 off = bj == ~0u ? ~0ull : nm_pt_tab_get(t, nw);
         if (off == ~0ull) drop = 1; else { g_c5_b[X->b0 + bj].offset = off; g_c5_b[X->b0 + bj].range = (u64)nw * 4; } }
-    if (drop) { X->nmd = 1; nm_cnt(NM_DROP, 1); }
+    if (drop && g_nm_canretry) g_nm_retry = 1;   /* n614: the caller executes what is resolved and tries again */
+    else if (drop) { X->nmd = 1; nm_cnt(NM_DROP, 1); }
     W50_PP(22);
 }
 
@@ -472,6 +509,7 @@ static void pt_defer(u64 lo, u64 hi) {   /* under c5_lock: a measured write outs
 /* nm_wb_drain: the frame's extent entry (its frame completed on the GPU). Updates the history, defers mispredicted bytes, sets the
    RAM write filter for the frame's data entries and cuts claimed-but-unwritten bytes from the GPU-written intervals. */
 static void pt_wx_drain(const NmWb *w, const u8 *hr) {
+    if (w->n == R3_GVM) { r3_ck_got(w, hr); return; }   /* n492 */
     const u32 *sl = hr ? (const u32 *)(hr + w->hoff) : 0; u32 nk = 0, na = 0; int ok = sl != 0;
     c5_lock();
     for (u32 q = (u32)w->a; q != (u32)w->a + (u32)w->n; q++) { const PtWq *e = &g_pt_wq[q % PT_WQ_N];

@@ -107,6 +107,7 @@ typedef struct {
     udr_u64 wake_waits, wake_done, wake_timeouts, wake_na;   /* w46 M6 item 3: udr_wait_gpu calls, GPU completions woken by, timeouts, not available / error (atomic adds) */
     udr_u64 sim_on, sim_heap, sim_limit, sim_used, sim_peak, sim_refused, sim_refused_bytes, sim_tracked;   /* w46 M6 item 2 (sim_vram_mb): heap index, limit bytes,
             udr's own direct allocations on that heap now / peak, refused allocations (+ bytes), live tracked allocations (VMA: its own heap limit) */
+    udr_u64 mf_on, mf_n, mf_bytes, mf_img, mf_fail, mf_sysp_n, mf_sysp_bytes;   /* n295 MEMFALL: fallback on; resources placed in system memory after device-local memory refused them (+ bytes, of them images); refused by every memory type; SYSPREF buffers placed in system memory (+ bytes) */
 } UdrStats;
 
 typedef struct { udr_u32 cmd, op; UdrId resource; udr_u32 writer_cmd, writer_op; } UdrHazard;
@@ -125,6 +126,7 @@ int udr_present(UdrCtx *c, UdrId image, udr_u32 readback_tag);
    1920x1088 image, whose last 8 rows are not part of the picture); 0 = the whole image */
 int udr_present_region(UdrCtx *c, UdrId image, udr_u32 src_w, udr_u32 src_h, udr_u32 readback_tag);
 const UdrStats *udr_stats(const UdrCtx *c);
+void udr_set_mem_fallback(UdrCtx *c, int on);   /* n295 MEMFALL (default on): a resource device-local memory refuses is placed in a system-memory type its requirements allow */
 int udr_set_host_ring_bytes(UdrCtx *c, udr_u64 n);   /* w60_259 B: host ring size (default UDR_HOST_RING_BYTES); 1 = set, 0 = already created / bad size */
 /* w47 G-DIFF (--ngf-mem-gdiff, dev, OFF): COPY_TO_HOST with pad bit 0 set compares the piece with a shadow on the GPU and copies only changed
    4 KB pages; flags[(pad >> 1) + j] = 0 unchanged / 1 changed / 2 copied whole (shadow not valid there). Set before the first COPY_TO_HOST. */

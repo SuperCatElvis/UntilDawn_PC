@@ -16,6 +16,78 @@
 #define E3_NO_MAIN
 #include "e3_loader.c"
 #include "gcn_ops_ci.h"   /* opcode names: the test assembles GCN programs by name */
+/* w50 PR2 (compat tool only): the production build leaves E6 out (UD_NO_E6, noe6_stub.c), so the few hardware-query
+   helpers this test program needs are copied here from e6_vk.c / e6_compat.h. UntilDawn.exe does not contain this file. */
+static int g_gather_ext_ok; static u64 g_n_sgs_stages;
+static int spv_xlane(const u32 *spv, u32 n) {
+    for (u32 i = 5; i < n; ) { u32 op = spv[i] & 0xFFFF, len = spv[i] >> 16; if (!len) break;
+        if (op == 17) { if (spv[i + 1] == 65 || spv[i + 1] == 64) return 1; } else if (op != 11 && op != 10) break;   /* past OpCapability / OpExtension / OpExtInstImport */
+        i += len; }
+    return 0;
+}
+static void *stage_sgs(VkPipelineShaderStageRequiredSubgroupSizeCreateInfo *sgs, int xlane, VkShaderStageFlagBits stage) {
+    if (!xlane || !g_dev.sg_ctl || !(g_dev.sg_req_stages & stage) || g_diag_mode == 5) return 0;
+    *sgs = (VkPipelineShaderStageRequiredSubgroupSizeCreateInfo){VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_REQUIRED_SUBGROUP_SIZE_CREATE_INFO, 0, 32};
+    g_n_sgs_stages++; return sgs;
+}
+static void dev_query(VkPhysicalDevice pd, DevCaps *c) {
+    h_memset(c, 0, sizeof *c);
+    VkPhysicalDeviceExternalMemoryHostPropertiesEXT hp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
+    VkPhysicalDevicePushDescriptorPropertiesKHR pp = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR, &hp};
+    VkPhysicalDeviceVulkan13Properties p13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_PROPERTIES, &pp};
+    VkPhysicalDeviceVulkan12Properties p12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_PROPERTIES, &p13};
+    VkPhysicalDeviceVulkan11Properties p11 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_PROPERTIES, &p12};
+    VkPhysicalDeviceProperties2 p2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &p11};
+    VkPhysicalDeviceProperties p0; vkGetPhysicalDeviceProperties(pd, &p0);   /* (1.0 call: safe before the version is known) */
+    c->api = p0.apiVersion;
+    { int k = 0; while (p0.deviceName[k] && k < 255) { c->name[k] = p0.deviceName[k]; k++; } c->name[k] = 0; }
+    c->vendor_id = p0.vendorID; c->device_id = p0.deviceID; c->driver_ver = p0.driverVersion; mem_copy(c->cache_uuid, p0.pipelineCacheUUID, 16);
+    c->discrete = p0.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU;
+    c->max_allocs = p0.limits.maxMemoryAllocationCount; c->max_push_const = p0.limits.maxPushConstantsSize; c->max_shared = p0.limits.maxComputeSharedMemorySize; c->max_aniso = p0.limits.maxSamplerAnisotropy;
+    Sb w = {c->why, 0, sizeof c->why};
+    if (c->api < VK_MAKE_API_VERSION(0, 1, 3, 0)) { sb_s(&w, "driver supports Vulkan "); sb_d(&w, VK_API_VERSION_MAJOR(c->api)); sb_s(&w, "."); sb_d(&w, VK_API_VERSION_MINOR(c->api)); sb_s(&w, " (1.3 needed; a driver update may add it); "); }
+    else {
+        vkGetPhysicalDeviceProperties2(pd, &p2);   /* the 1.1+ chain only on a 1.3 device */
+        { int k = 0; while (p12.driverName[k] && k < 255) { c->driver_name[k] = p12.driverName[k]; k++; } c->driver_name[k] = 0; }
+        { int k = 0; while (p12.driverInfo[k] && k < 255) { c->driver_info[k] = p12.driverInfo[k]; k++; } c->driver_info[k] = 0; }
+        c->max_alloc = p11.maxMemoryAllocationSize; c->max_buf = p13.maxBufferSize; c->host_align = hp.minImportedHostPointerAlignment;
+        c->max_push_desc = pp.maxPushDescriptors;
+        c->sg_size = p11.subgroupSize; c->sg_ops = p11.subgroupSupportedOperations; c->sg_stages = p11.subgroupSupportedStages;
+        c->sg_min = p13.minSubgroupSize; c->sg_max = p13.maxSubgroupSize; c->sg_req_stages = p13.requiredSubgroupSizeStages;
+        c->fc_den_pres32 = p12.shaderDenormPreserveFloat32; c->fc_den_ftz32 = p12.shaderDenormFlushToZeroFloat32; c->fc_rte32 = p12.shaderRoundingModeRTEFloat32;
+        c->fc_rtz32 = p12.shaderRoundingModeRTZFloat32; c->fc_szinf32 = p12.shaderSignedZeroInfNanPreserveFloat32;
+        c->fc_den_pres16 = p12.shaderDenormPreserveFloat16; c->fc_den_ftz16 = p12.shaderDenormFlushToZeroFloat16; c->fc_den_pres64 = p12.shaderDenormPreserveFloat64; c->fc_den_ftz64 = p12.shaderDenormFlushToZeroFloat64;
+    }
+    { VkPhysicalDeviceMemoryProperties mp; vkGetPhysicalDeviceMemoryProperties(pd, &mp);
+      for (u32 i = 0; i < mp.memoryHeapCount; i++) if ((mp.memoryHeaps[i].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) && mp.memoryHeaps[i].size > c->vram) c->vram = mp.memoryHeaps[i].size; }
+    if (c->api >= VK_MAKE_API_VERSION(0, 1, 3, 0)) {
+        if (!vk_has_ext(pd, "VK_KHR_swapchain")) sb_s(&w, "no VK_KHR_swapchain; ");
+        if (!vk_has_ext(pd, "VK_EXT_external_memory_host")) sb_s(&w, "no VK_EXT_external_memory_host (the renderer reads game memory in place); ");
+        if (!vk_has_ext(pd, "VK_KHR_push_descriptor")) sb_s(&w, "no VK_KHR_push_descriptor; ");
+        VkPhysicalDeviceVulkan13Features f13 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES};
+        VkPhysicalDeviceVulkan12Features f12 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES, &f13};
+        VkPhysicalDeviceFeatures2 f2 = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &f12};
+        vkGetPhysicalDeviceFeatures2(pd, &f2);
+        if (!f12.bufferDeviceAddress) sb_s(&w, "no bufferDeviceAddress; ");
+        if (!f13.dynamicRendering) sb_s(&w, "no dynamicRendering; ");
+        if (!f2.features.shaderInt64) sb_s(&w, "no shaderInt64; ");
+        if (!f2.features.shaderStorageImageWriteWithoutFormat || !f2.features.shaderStorageImageReadWithoutFormat) sb_s(&w, "no storage images without format; ");
+        if (!f2.features.textureCompressionBC) sb_s(&w, "no BC texture compression; ");
+        if (!f2.features.independentBlend) sb_s(&w, "no independentBlend; ");
+        if (!f2.features.fragmentStoresAndAtomics) sb_s(&w, "no fragmentStoresAndAtomics; ");
+        if (c->max_push_const < 128) sb_s(&w, "push constants < 128 bytes; ");
+        if (c->max_push_desc < 32) sb_s(&w, "fewer than 32 push descriptors; ");
+        u32 need_ops = VK_SUBGROUP_FEATURE_BASIC_BIT | VK_SUBGROUP_FEATURE_QUAD_BIT | VK_SUBGROUP_FEATURE_SHUFFLE_BIT | VK_SUBGROUP_FEATURE_BALLOT_BIT | VK_SUBGROUP_FEATURE_ARITHMETIC_BIT;
+        if ((c->sg_ops & need_ops) != need_ops) sb_s(&w, "subgroup quad/shuffle/ballot/arithmetic operations missing; ");
+        if ((c->sg_stages & (VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT)) != (VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT)) sb_s(&w, "subgroup operations not in fragment+compute stages; ");
+        if (c->host_align > 65536) sb_s(&w, "host memory import needs alignment above 64 KB (game regions are 64 KB aligned); ");
+        /* (subgroups narrower than 32 lanes are not a requirement: the game's cross-lane instructions are all quad swizzles and
+           ballot-based append counters, correct at any width; the 32-lane request is made where the device offers it) */
+    }
+    c->ok = c->why[0] == 0;
+}
+static const char *compat_vendor_name(u32 id) { return id == 0x10DE ? "NVIDIA" : id == 0x1002 ? "AMD" : id == 0x8086 ? "Intel" : id == 0x13B5 ? "ARM" : id == 0x5143 ? "Qualcomm" : id == 0x10005 ? "Mesa/lavapipe" : "other"; }
+#define dev_vendor_name compat_vendor_name
 
 static void *g_rep;
 static int g_nfail, g_npass, g_ninfo;
@@ -623,7 +695,7 @@ int e3_main(int argc, char **argv) {
 #endif
     }
     g_rep = plat_open_write("ud_compat_report.txt");
-    rp("Until Dawn native port v" UD_VERSION " - hardware compatibility test (build " __DATE__ " " __TIME__ ")\n");
+    rp("Until Dawn native port " UD_VERSION_SHOW " - hardware compatibility test (build " __DATE__ " " __TIME__ ")\n");
     { u32 maj = 0, mn = 0, bld = 0; if (plat_os_version(&maj, &mn, &bld)) { char b[48]; Sb s = {b, 0, sizeof b}; sb_d(&s, maj); sb_s(&s, "."); sb_d(&s, mn); sb_s(&s, " build "); sb_d(&s, bld); kv("os.windows", b); } }
 #ifdef _WIN32
     tls_probe("start"); list_layers();   /* issue #9 */

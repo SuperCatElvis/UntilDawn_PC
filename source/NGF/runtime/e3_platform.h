@@ -8,7 +8,8 @@ typedef signed char i8;
 typedef int i32;
 typedef long long i64;
 #define SYSV __attribute__((sysv_abi))
-#define UD_VERSION "0.6.0"   /* the release this program is (log, file properties, compatibility test) */
+#define UD_VERSION_SHOW "v0.6.0 Pre-Release 2"   /* what the player sees */
+#define UD_VERSION "0.6.0.3"   /* the release this program is (log, file properties, compatibility test) */
 /* w28_int: build kind. 1 = a development build (not a release): the updater never checks for, installs over or restores
    such a program (ud_update_main.h, ud_update_hook). A release sets 0 and a plain version number. UD_BUILD_KIND_MARK is
    stored in the program file and searched for by ud_update.exe. */
@@ -22,7 +23,20 @@ static void feas_classify(void **pg, i64 n, u64 caller); static void feas_wnote(
 static void feas_libc(u64 d, u64 n, int kind, u64 ra); static void feas_submit(u32 count, void **dcb, u32 *dsz, void **ccb, u32 *csz);
 static int g_ngf_res, g_ngf_res_cmp; static int g_nr_tbsync, g_nr_cpcheck; static int g_ngf_c5_tess; static int g_ngf_gs; static int g_w11_tfcull, g_w11_tpc, g_w11_sfetch, g_w11_gsinst, g_w11_gss0;   /* audit w11 (dev, OFF): --ngf-c5-tess-tfcull, --ngf-c5-tess-pc, --ngf-c5-stage-fetch, --ngf-gs-inst, --ngf-gs-s0 */ static int g_ngf_c5_tdraw; static int g_ngf_c5_tdiag, g_ngf_c5_tl1, g_ngf_c5_tflip, g_ngf_c5_ftess, g_ngf_c5_tnops, g_ngf_c5_tzall, g_ngf_c5_recyc; static int g_nsh_shapes; static int g_nsh_spipes; static int g_nsh_lazyb; static int g_nsh_bufm; static int g_nsh_spvd; static int g_nsh_nowr; static int g_nsh_shmask; static int g_nsh_prep; static int g_nsh_pack; static int g_nsh_dcache; static void ngf_res_submit_sync(void); static void ngf_res_flip(void); static void ngf_res_report(void); static void ngf_res_cmp_report(void); static void ngf_res_cmp_e6(unsigned long long addr, unsigned int vkfmt, unsigned int first, unsigned int nlev, const unsigned char *lin, const void *levels, unsigned int bpe);   /* v0.6.0 M-C C2 NGF resources (ngf_res.c / ngf_res_compare.c) */
 static int g_ngf_pool_n; static int g_ngf_validate, g_ngf_validate_sync; static int g_ngf_dev_sel; static const char *g_opt_gpu_sel; static const char *g_ngf_vk_prof, *g_ngf_vk_prof_dir;   /* w60_228v (dev, off): --ngf-vk-profile NAME, --ngf-vk-profile-dir DIR */   /* w41_p0 (P0): --ngf-dev-select (dev, off); --gpu / settings gpu (was declared in e6_vk.c) */ static const char *g_pcache_path = "e6_pipeline_cache.bin", *g_pcache_tmp = "e6_pipeline_cache.tmp";   /* (moved from e6_vk.c, w41_p0) the driver pipeline-cache file; UntilDawn.exe: Cache\\vulkan_pipelines.bin; NGF takes its Cache folder from it */ static const char *g_prep_dir;   /* (moved from e6_prep.c, w41_p0) --cache-dir */ static int g_skp_state;   /* (moved from e6_vk.c, w41_p0) STATUS 86: 1 = the game's own skip prompt is in the legal-line movie (ud_skipprompt.c), -1 failed */ static int g_ngf_mrt_int; static int g_ngf_c5_twinfwd; static int g_opt_movie_auto, g_opt_anchor_skip;   /* w60_209 (dev, off): unattended comparison runs */ static unsigned int g_ngf_mem_ramchk; static int g_ngf_mem_wt, g_ngf_mem_wb, g_ngf_mem_gc; static int g_ngf_cube_arr, g_ngf_nocube_arr; static int g_ngf_pool_destroy; static int g_ngf_pool_exit, g_ngf_pool_prio, g_ngf_pool_prio_set; static int g_ngf_pool_nobuild; static int g_ngf_keycheck; static int g_ngf_desc; static int g_ngf_shlife; static void ngf_shlife_bind(unsigned long long code_addr, int stage, unsigned int flip); static unsigned int ngf_shlife_announced(unsigned long long code_addr);   /* v0.6.0 M-C C3 log-only shader lifecycle probe (ngf_shlife.c; --ngf-shlife) */
-static unsigned long long g_ngf_c5_probeps;   /* w60_166 */
+static unsigned long long g_ngf_c5_probeps = 0x8e7;   /* w60_166; n646 (PR2): starts at the play switch the launchers pass, so a player start has the independent page store */
+/* n408 PERF (experimental switches, --ngf-c5-probe-ps): 0x7f1 label points, 0x7f6 bulk classes to 128 MB, 0x7f7 both; 0x7f8-0x7ff = both + one further experiment
+   (0x7f8 write-back emit skips ranges with no GPU writer since the last split-point write-back, 0x7f9 the same decision verified without skipping). */
+/* n468 COMBINED (agent GROUND, for the user's morning build; every part stays switchable on its own): 0x86f = label rule (n467, as 0x861) + hair-depth repair
+   (n461 0x87b + HAIRDEPTH forward on) + PERF 0x7f7 + PERF depth-copy route (0x7fa); 0x86e = the same without the depth-copy route. */
+/* n484 (agent OWNER): the owner switches 0x8d0-0x8df run on top of 0x86f (label rule + hair repair + 0x7f7 + depth route); 0x8db / 0x8dc also keep the per-flip light record (as 0x86d) */
+#define N484_OW() (g_ngf_c5_probeps >= 0x8d0 && g_ngf_c5_probeps <= 0x8ef)   /* n492: 0x8e0-0x8ef too */
+#define N468_ON() (g_ngf_c5_probeps == 0x86f || g_ngf_c5_probeps == 0x86e || g_ngf_c5_probeps == 0x86d || N484_OW())
+/* n420 (agent GROUND): the in-memory light record (n465) cost 8-9 ms per flip on the game thread (plat_readable chain every flip call): it is OFF in the combined
+   switches 0x86f / 0x86e and ON only with 0x87e, 0x860 and 0x86d (= 0x86f + the record, for the per-cut metric). N420_DZ = the depth-copy route of 0x86f. */
+#define N420_REC() (g_ngf_c5_probeps == 0x87e || g_ngf_c5_probeps == 0x860 || g_ngf_c5_probeps == 0x86d || g_ngf_c5_probeps == 0x8db || g_ngf_c5_probeps == 0x8dc)
+#define N420_DZ() (g_ngf_c5_probeps == 0x86f || g_ngf_c5_probeps == 0x86d || N484_OW())
+#define PF_LBL() (g_ngf_c5_probeps == 0x7f1 || (g_ngf_c5_probeps >= 0x7f7 && g_ngf_c5_probeps <= 0x7ff) || N468_ON())
+#define PF_BULK() (g_ngf_c5_probeps == 0x7f6 || (g_ngf_c5_probeps >= 0x7f7 && g_ngf_c5_probeps <= 0x7ff) || N468_ON())
 /* w60_235 (--ngf-c5-pipewait, dev, OFF): in the C5 window a draw / dispatch whose pipeline or shader variant is still being
    translated / compiled WAITS for it (bounded) instead of being skipped (BLACKFRAME_ANALYSIS.md: n417b's new shot was never
    drawn; every window skipped 10-35 required draws as 'pipeline not ready'). */
@@ -64,8 +78,9 @@ static void w50_ev(unsigned k, unsigned long long a, unsigned long long b); stat
 static unsigned long long g_w50_bws[8]; static volatile unsigned long long g_n272_mb[2]; static volatile unsigned long long g_n273_minep = ~0ull; static unsigned long long g_n273_adv[2]; static unsigned g_n274_msk; static volatile unsigned long long g_n274_mskn[3]; static unsigned g_n275_ns; static volatile unsigned long long g_n275_nsn[5];   /* n275 NOSNAP (--ngf-mem-rmir-dgen-nosnap, dev, OFF, needs MSKIP): [0] draw-call snapshots skipped (wholly GPU-owned), [1] their bytes, [2] submit: span-bound, [3] submit: CPU part from RAM (merge), [4] submit: no GPU part at all -> RAM upload */
 #define N275_SENT 0xFFFFFFFFFFFF0000ull   /* n274 MSKIP (--ngf-mem-rmir-dgen-mskip, dev, OFF): merges skipped (wholly GPU-owned), bytes, merges kept (partly CPU-owned) */   /* n273 L2SAFE (with --ngf-copyeng 2): ring-advance clamp to the oldest executed record epoch; advances / clamped */   /* n272 MERGESTAT: merged learned-range bytes, of them GPU-owned pieces (span copies) */   /* w50 BWSITE: BUFFER_WRITE bytes by site (0 c5 ring copy, 1 c5 circ table, 2 immut, 3 c5 other, 4 mem span complement, 5 pt span, 6 tables, 7 cefill) */
 static unsigned g_w50_vspos, g_w50_vspb; enum { W50_VSP_BYTES = 8u << 20 }; static volatile unsigned g_w50_vsparm;   /* VSPOS: the NGF frame whose draws are captured (VSDUMP gated to it) */   /* w50 VSPOS (--ngf-diag-vspos, dev, OFF) */
-struct UdrCtx; extern int udr_poll_arb(struct UdrCtx *c); extern int udr_gpucat; extern unsigned long long udr_gpc_ns[8], udr_gpc_cbs, udr_gpc_full;   /* w50 GPUCAT (renderer, dev) */
-extern int udr_mk_split; extern unsigned long long udr_mk_stat[4];   /* n280 MKSPLIT (renderer) */
+extern int udr_dz; extern unsigned long long udr_dz_n[16]; extern unsigned udr_dz_mis(int i);   /* n411 PERF (switch 0x7fa / 0x7fb): depth-copy route of the renderer */
+struct UdrCtx; extern int udr_poll_arb(struct UdrCtx *c); extern int udr_gpucat; extern unsigned long long udr_gpc_ns[8], udr_gpc_cbs, udr_gpc_full; extern unsigned long long udr_pfc_ns[24], udr_pfc_n[24]; extern void (*udr_ev)(unsigned k, unsigned long long a, unsigned long long b);   /* n409 PERF */   /* w50 GPUCAT (renderer, dev) */
+extern int udr_mk_split; extern unsigned long long udr_mk_stat[4]; extern int udr_tile_given_pitch; extern unsigned long long udr_tile_given_n;   /* n286 */   /* n280 MKSPLIT (renderer) */
 static int g_w50_opw; static unsigned long long g_w50_spvd; extern int udr_async_readback; extern unsigned long long udr_view_deferred; extern unsigned long long udr_async_rb_n; extern unsigned long long udr_fup_n, udr_fup_sub, udr_fup_bytes, udr_ce_subs, udr_ce_fallback; extern unsigned udr_ce_on, udr_ce_fam; extern unsigned long long udr_upb[8], udr_upn[8]; extern int udr_opprof_on; extern unsigned long long udr_opprof_t[128], udr_opprof_n[128];
 static int g_w50_opval; static int g_w50_dcbx; static unsigned long long g_w50_dcbx_n; static unsigned long long g_w50_nokill, g_w50_noz; static int g_w50_ys; static unsigned long long g_w50_ys_from; static unsigned long long g_w50_ysa[64], g_w50_ysn[64], g_w50_ysmain; static unsigned long long g_rtrb_watch, g_c5_trb; static unsigned g_c5_trf; static unsigned g_ngf_c5_chunk; static void *g_fs_host_h[4]; static int g_ngf_c5_rtfwd;   /* w50: NGF host threads the --feas-sample sampler also samples (0 backend, 1 S4, 2 present) */ static int g_ngf_shaders; static unsigned int g_ngf_c5_frame, g_ngf_c5_probe, g_ngf_c5_frames, g_ngf_c5_recopy, g_ngf_c5_solo, g_ngf_c5_cepay, g_ngf_c5_dyntex, g_ngf_c5_nocepay, g_ngf_c5_nodyntex, g_ngf_c5_gaps, g_ngf_c5_storage, g_ngf_c5_fresh, g_ngf_c5_twinsamp, g_ngf_c5_clrcol, g_ngf_c5_dmaprobe, g_ngf_c5_storseed, g_ngf_c5_quad, g_ngf_c5_append, g_ngf_c5_lwexec, g_ngf_c5_vol, g_ngf_c5_dbounds, g_ngf_c5_rtalias, g_ngf_c5_disp, g_ngf_c5_bulk, g_ngf_c5_dsize, g_ngf_c5_freshbc, g_ngf_c5_onealias, g_ngf_c5_freshmax, g_ngf_c5_bulkmin, g_ngf_c5_nsps, g_ngf_c5_arrview, g_ngf_mem_wb2; static volatile unsigned int g_ngf_c5_win, g_ngf_c5_zclamp; static unsigned long long g_ngf_dbg_ps; static unsigned int g_ngf_dbg_pc, g_ngf_dbg_regs; static unsigned long long g_ngf_c5_sps[8]; static void ngf_c5_flip(unsigned long long disp); static void ngf_shader_flip(void); static void ngf_shader_report(void); static void ngf_shader_install(void);   /* v0.6.0 M-C C3 NGF shaders / pipelines (ngf_shader.c) */
 #ifndef NGF_PM4_COMPARE
@@ -761,7 +776,7 @@ static int wt_read(unsigned long long *cur, void (*f)(void *, unsigned long long
    sparse bitsets, 1 MB chunks of 256 pages (open addressing, static). Native Windows API only; no PS4 model. Off: the
    plat_dirty_* functions below are exactly the old code. */
 static u64 plat_ticks(void);
-enum { WTS_CL = 3, WTS_HN = 1 << 16 };   /* w50 RMIR: client 2 = the NGF read mirror (subscribed only when on) */
+enum { WTS_CL = 4, WTS_HN = 1 << 16 };   /* n345: client 3 = the texture registry (WWTEX) */   /* w50 RMIR: client 2 = the NGF read mirror (subscribed only when on) */
 typedef struct { u64 key, b[4]; } WtsChunk;   /* key = chunk index * 2 + 1 (0 = empty) */
 static WtsChunk g_wts_h[WTS_CL][WTS_HN]; static u32 g_wts_nh[WTS_CL]; static u64 g_wts_pend[WTS_CL], g_wts_lo[WTS_CL], g_wts_hi[WTS_CL];
 static int g_wts_on; static volatile int g_wts_lk; static u32 g_wts_ovf[WTS_CL];
@@ -1392,7 +1407,7 @@ static void plat_disp_toggle(void *hw) {
     if (!g_disp.borderless) {
         g_disp.have_rest = GetWindowRect(hw, g_disp.rest) != 0;
         g_disp.borderless = 1; g_disp.mon = mi;
-        SetWindowLongPtrA(hw, -16, (i64)0x90000000u);
+        SetWindowLongPtrA(hw, -16, (i64)0x900A0000u);
         SetWindowPos(hw, 0, m->x, m->y, g_disp.sim_w ? g_disp.sim_w : m->w, g_disp.sim_h ? g_disp.sim_h : m->ht, 0x0004 | 0x0020 | 0x0040 /* NOZORDER | FRAMECHANGED | SHOWWINDOW */);
     } else {
         g_disp.borderless = 0; g_disp.mon = mi;
@@ -1412,6 +1427,7 @@ static void plat_disp_toggle(void *hw) {
 }
 /* window thread: a borderless window covers the monitor it is on (after Win+Shift+arrow, a resolution change, a monitor unplugged) */
 static void plat_disp_refit(void *hw) {
+    { __declspec(dllimport) int WINAPI IsIconic(void *); if (IsIconic(hw)) return; }   /* PERF-PREPWIN: a minimised window is not moved back over the monitor */
     if (!g_disp.borderless || g_disp.sim_w) return;
     plat_mon_enum(); int mi = plat_mon_of_window(hw); if (mi < 0) return;
     PlatMon *m = &g_mon[mi]; i32 wr[4]; if (!GetWindowRect(hw, wr)) return;
@@ -1449,7 +1465,7 @@ static WINAPI u32 plat_window_thread(void *arg) {
     g_disp_on_p = &g_disp.on; g_disp_toggle_p = &g_disp.toggle_req; g_disp_refit_p = &g_disp.refit;
     if (g_disp.on) {   /* w6_disp: the rectangle plat_disp_resolve() chose */
         i32 o[4]; plat_disp_window_rect(o); g_win_borderless = g_disp.borderless;
-        hw = CreateWindowExA(0, "UD_E5", g_win_title, g_disp.borderless ? 0x90000000u : 0x10CF0000u, o[0], o[1], o[2], o[3], 0, 0, inst, 0);
+        hw = CreateWindowExA(0, "UD_E5", g_win_title, g_disp.borderless ? 0x900A0000u /* popup, visible, sysmenu + minimise box (taskbar) */ : 0x10CF0000u, o[0], o[1], o[2], o[3], 0, 0, inst, 0);
         if (hw && !g_disp.borderless) plat_disp_fix_client(hw, g_disp.w, g_disp.h);
         g_disp.refit = 0;
     } else
@@ -2116,3 +2132,7 @@ int e3_main(int argc, char **argv);
 int main(int argc, char **argv) { return e3_main(argc, argv); }
 #endif
 #endif
+
+/* n612 combined candidate: native decal stream-out is OFF with 0x881 and with the page-store switches 0x8e7 / 0x8eb / 0x8ec, so the store arm carries the same graphics configuration as the confirmed play build (decals unconfirmed). */
+/* n630 (graphics, 27 Dec): the play switch 0x8e7 draws the decal stream-out draws again (n622 refused them: 5836 in the user's run). */
+#define NGF_SO_OFF(v) ((v) == 0x881 || (v) == 0x8eb || (v) == 0x8ec)

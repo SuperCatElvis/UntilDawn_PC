@@ -536,8 +536,10 @@ static int sfo_get(const u8 *d, u64 n, const char *key, char *out, int outn) {
 }
 
 /* param.sfo of a game folder: TITLE_ID / APP_VER (0 if unreadable) */
+static const char *g_ud_sfo_ovl;   /* n302 TEST (--ud-validate-test, dev): param.sfo taken from this file instead of the game folder ("-" = missing) */
 static int ud_read_sfo(const char *dir, char id[32], char ver[16]) {
-    char p[1200]; path_join(p, dir, "sce_sys/param.sfo"); u64 n = 0; u8 *d = (u8 *)plat_read_file(p, &n);
+    char p[1200]; path_join(p, dir, "sce_sys/param.sfo"); if (g_ud_sfo_ovl) { if (g_ud_sfo_ovl[0] == '-' && !g_ud_sfo_ovl[1]) { id[0] = ver[0] = 0; return 0; } { int k_ = 0; while (g_ud_sfo_ovl[k_] && k_ < 1199) { p[k_] = g_ud_sfo_ovl[k_]; k_++; } p[k_] = 0; } }
+    u64 n = 0; u8 *d = (u8 *)plat_read_file(p, &n);
     id[0] = ver[0] = 0; if (!d) return 0;
     sfo_get(d, n, "TITLE_ID", id, 32); sfo_get(d, n, "APP_VER", ver, 16); return 1;
 }
@@ -582,6 +584,13 @@ static int ud_validate(const char *dir, UdMsg *msg) {
             um(msg, ".\n\nThis program changes the game's own code at fixed places, so it only runs the exact 01.03 program. Found:\n    title ");
             um(msg, id[0] ? id : "?"); um(msg, ", version "); um(msg, ver[0] ? ver : "?"); um(msg, "\n    SHA-256 "); um(msg, h);
             um(msg, "\n    code fingerprint "); um(msg, code);
+            { u8 mg_[4] = {0, 0, 0, 0}; void *ff_ = hf_open_rb(p); if (ff_) { hf_read(ff_, mg_, 4); hf_close(ff_); }   /* n302 (issue #23): tell a still-signed console executable from a different build */
+              um(msg, "\n    size "); um_d(msg, esz);
+              if (mg_[0] == 0x7F && mg_[1] == 'E' && mg_[2] == 'L' && mg_[3] == 'F')
+                  um(msg, "\n\nThis eboot.bin is a plain ELF program (as some console dump tools write it). The supported 01.03 eboot.bin is in the PS4 SELF "
+                          "form that PKG extraction produces (41,400,250 bytes); please report the lines above so this form can be checked.");
+              else if (mg_[0] == 0x4F && mg_[1] == 0x15 && mg_[2] == 0x3D && mg_[3] == 0x1D && (u64)esz != UD_EBOOT_SIZE)
+                  um(msg, "\n\nThis eboot.bin is a PS4 SELF program of a different size than the supported 01.03 build (41,400,250 bytes)."); }
             um(msg, "\n\nThe file may be damaged, from another version, or modified (speed patches and other mods replace this file). "
                     "If this is an unmodified 01.03 dump of another regional edition, please report the lines above.");
         }
@@ -614,7 +623,10 @@ static int ud_validate(const char *dir, UdMsg *msg) {
         for (u64 i = 0; F && i < nf; i++) {
             path_join(p, dir, F[i].path); nfiles++;
             i64 sz = plat_file_size(p);
+            if (g_ud_sfo_ovl && str_eq(F[i].path, "sce_sys/param.sfo")) sz = (g_ud_sfo_ovl[0] == '-' && !g_ud_sfo_ovl[1]) ? -1 : plat_file_size(g_ud_sfo_ovl);   /* n302 TEST */
             if (sz == (i64)F[i].size) continue;
+            { const char *q_ = F[i].path, *m_ = "sce_sys/"; while (*m_ && *q_ == *m_) { q_++; m_++; }
+              if (!*m_ && sz >= 0) continue; }   /* n302 (issue #23): sce_sys metadata (param.sfo ...) differs in size between dump / extraction tools; param.sfo is validated by its content above (TITLE_ID + APP_VER of the eboot's edition); only its presence is required here */
             if (sz < 0) nmiss++; else nbad++;
             if (nmiss + nbad <= 8) { um(&list, "    "); um(&list, F[i].path); um(&list, sz < 0 ? "  (missing)\n" : "  (wrong size)\n"); }
         }

@@ -31,3 +31,14 @@ MonitorFromWindow
 SetWindowPos
 SetWindowLongPtrA
 CreateIconFromResourceEx
+ShowWindow
+IsIconic
+IsWindowVisible
+GetForegroundWindow
+SetForegroundWindow
+GetShellWindow
+GetWindowLongA
+PostMessageA
+EnumWindows
+GetWindowThreadProcessId
+PrintWindow

@@ -128,7 +128,7 @@ int udr_shaderc_compile(const UdrShadercIn *in, UdrShadercOut *o) {
     g.code_addr = trx.base; g.read = tr_read; g.ctx = (void *)&trx;
     g.n_user = in->ty ? in->ty_nuser : (in->rsrc2 >> 1) & 0x1F; g.rsrc1 = in->rsrc1; g.rsrc2 = in->rsrc2;
     if (in->ty) { g.ty = 1; g.ty_nvgpr = in->ty_nvgpr; g.ty_vcc = in->ty_vcc; g.ty_interp = in->ty_interp; for (int k = 0; k < 32; k++) { g.ty_in_loc[k] = in->ty_in_loc[k]; g.ty_in_fl[k] = in->ty_in_fl[k]; } g.ty_cs_lds_dw = in->ty_cs_lds_dw; g.ty_cs_tidig = in->ty_cs_tidig; g.ty_cs_tgid = in->ty_cs_tgid; g.ty_cs_tgsize = in->ty_cs_tgsize; }   /* R1-b; C5 typed compute */
-    g.ps_input_ena = in->ps_input_ena; g.ps_input_addr = in->ps_input_addr; g.ps_in_control = in->ps_in_control; g.ps_early_z = in->ps_early_z; g.ps_quad_mask = in->ps_quad_mask; g.ps_nokill = in->ps_nokill; g.vs_bigpos = in->vs_bigpos;
+    g.ps_input_ena = in->ps_input_ena; g.ps_input_addr = in->ps_input_addr; g.ps_in_control = in->ps_in_control; g.ps_early_z = in->ps_early_z; g.ps_quad_mask = in->ps_quad_mask; g.ps_cb_slots = in->ps_cb_slots; g.ps_nokill = in->ps_nokill; g.vs_bigpos = in->vs_bigpos;
     for (int k = 0; k < 32; k++) g.ps_input_cntl[k] = in->ps_input_cntl[k];
     for (int k = 0; k < 8; k++) g.ps_mrt_int[k] = in->ps_mrt_int[k];   /* w60_204 */
     for (int k = 0; k < 3; k++) g.cs_threads[k] = in->cs_threads[k];

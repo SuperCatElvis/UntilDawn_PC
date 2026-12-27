@@ -1,4 +1,4 @@
-# Source code (v0.6.0 Pre-Release 1)
+# Source code (v0.6.0 Pre-Release 2)
 
 The source is split into two folders, so that the old E6 renderer can be archived and later removed without touching the native build.
 
@@ -20,6 +20,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File source\NGF\build_windows.ps1
 * `-Vma`: the native renderer's Vulkan Memory Allocator; release builds use it.
 * `-EmbedUpdater`: builds the updater into `UntilDawn.exe`, as the releases do. Needs `python` on PATH.
 * An unclosed `/* ... */` comment stops the build (`-Werror=comment`).
+
+## The experimental launcher
+
+`NGF/launcher/` holds `UntilDawnLauncher.exe`'s source; `sh build.sh` builds it (clang, lld-link, llvm-dlltool).
 
 ## Building the E6 development reference (optional)
 

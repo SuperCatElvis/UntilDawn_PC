@@ -1,3 +1,15 @@
+/* n407 PERF (switch 0x7f1; 0x7f7 = with the 128 MB bulk classes; experimental): early-label split points only after chunks that carry an end-of-pipe label in the game's
+   CPU-read label array (RECON frame_time.md: wind, texture copies, decals, light statistics, frame fence). Other label / writeData records
+   then complete with the next point or the frame, i.e. never earlier than today. Table of chunk addresses noted at record time. */
+enum { PF_LBL_N = 256 }; static unsigned long long g_pf_lbl[PF_LBL_N], g_pf_lbln[4]; static volatile unsigned g_pf_lbllk;   /* n: 0 marks, 1 takes hit, 2 takes miss, 3 table full */
+static void pf_lbl_mark(unsigned long long ch) { if (!ch) return; while (__atomic_exchange_n(&g_pf_lbllk, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    unsigned h = (unsigned)((ch >> 4) * 2654435761u) & (PF_LBL_N - 1), fr = PF_LBL_N; int have = 0;
+    for (unsigned k = 0; k < PF_LBL_N; k++) { unsigned j = (h + k) & (PF_LBL_N - 1); if (g_pf_lbl[j] == ch) { have = 1; break; } if (!g_pf_lbl[j] && fr == PF_LBL_N) fr = j; }
+    if (!have) { if (fr < PF_LBL_N) { g_pf_lbl[fr] = ch; g_pf_lbln[0]++; } else g_pf_lbln[3]++; }
+    __atomic_store_n(&g_pf_lbllk, 0, __ATOMIC_RELEASE); }
+static int pf_lbl_take(unsigned long long ch) { int hit = 0; while (__atomic_exchange_n(&g_pf_lbllk, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause();
+    for (unsigned j = 0; j < PF_LBL_N; j++) if (g_pf_lbl[j] == ch) { g_pf_lbl[j] = 0; hit = 1; }
+    g_pf_lbln[hit ? 1 : 2]++; __atomic_store_n(&g_pf_lbllk, 0, __ATOMIC_RELEASE); return hit; }
 /* ngf.c - v0.6.0 stage 2, M-B: NGF (native graphics front end) SHADOW RECORDER. Ours. Development build only.
    Included next to feas.c in e3_loader.c. Off unless --ngf-shadow.
 
@@ -182,7 +194,7 @@ enum { NGF_PZ_NONE = 0, NGF_PZ_D16 = 1, NGF_PZ_D32F = 2, NGF_PZ_BAD = 3 };   /* 
 typedef struct {
     u8 vs_ok, ps_ok, vs_vcc, vs_nuser, ps_nuser, ps_zorder, ps_zexp, ps_kill;   /* zorder: 0 late, 1 early then late, 2 re-Z, 3 early (re-Z) */
     u16 vs_nvgpr, ps_nvgpr, ps_interp, psin_n;
-    u8 po_zk, po_zset, ps_qmask, pad1; u32 po_zbadv, pad2, pad3;   /* ps_qmask (w50 S1, --ngf-aamask): 4-bit per-quad pixel mask, 0 = every pixel */   /* po_zbadv: an unsupported format value, for the report only */
+    u8 po_zk, po_zset, ps_qmask, ps_cbsl; u32 po_zbadv, pad2, pad3;   /* ps_qmask (w50 S1, --ngf-aamask): 4-bit per-quad pixel mask, 0 = every pixel */   /* po_zbadv: an unsupported format value, for the report only */
     u8 psin_loc[32], psin_fl[32];
 } NgfSh;
 _Static_assert(sizeof(NgfSh) % 8 == 0, "NgfSh size");
@@ -192,10 +204,11 @@ static void ngf_ty_vs(NgfSh *h, const u32 *r) {
     h->vs_ok = 1; h->vs_nvgpr = (u16)(((r[2] & 0x3F) + 1) * 4); h->vs_vcc = (u8)((r[2] >> 24) & 3); h->vs_nuser = (u8)((r[3] >> 1) & 0x1F);
 }
 static void ngf_ty_ps(NgfSh *h, const u32 *r) {
-    if (!r) { h->ps_ok = 0; h->ps_nvgpr = 0; h->ps_nuser = 0; h->ps_interp = 0; h->ps_zorder = h->ps_zexp = h->ps_kill = 0; return; }
+    if (!r) { h->ps_ok = 0; h->ps_nvgpr = 0; h->ps_nuser = 0; h->ps_interp = 0; h->ps_zorder = h->ps_zexp = h->ps_kill = h->ps_cbsl = 0; return; }
     h->ps_ok = 1; h->ps_nvgpr = (u16)(((r[2] & 0x3F) + 1) * 4); h->ps_nuser = (u8)((r[3] >> 1) & 0x1F); h->ps_interp = (u16)(r[6] & 0xFFFF);
     if (r[6] >> 16) __atomic_or_fetch(&g_ngf_psena_extra, r[6] >> 16, __ATOMIC_RELAXED);
     h->ps_zorder = (u8)((r[10] >> 4) & 3); h->ps_zexp = (u8)(r[10] & 1); h->ps_kill = (u8)((r[10] >> 6) & 1);
+    { u32 m = 0; for (u32 s_ = 0; s_ < 8; s_++) if ((r[11] >> (4 * s_)) & 0xF) m |= 1u << s_; h->ps_cbsl = (u8)((m & (m + 1)) ? m : 0); }   /* n635: CB_SHADER_MASK, kept only when it has a hole */
 }
 static void ngf_ty_psin(NgfSh *h, const u32 *t, u32 n) {
     if (!t) n = 0; h->psin_n = (u16)n; u32 ex = 0;
@@ -238,7 +251,7 @@ typedef struct {   /* typed API state; reset by init */
     NgfTs ts;   /* R1-a: typed render state; key block B */
     NgfSh sh;   /* R1-b: typed shader-stage state; key block C */
     struct { u64 ls, hs; u32 stages, ls_lds, ls_nvgpr, hs_nvgpr, ls_nuser, hs_nuser, domain, part, topo, ppt, icp, ocp, oclds, maxl, minl, cfg_ok, cfg_raw; } tess;   /* w60_186 (--ngf-c5-tess): typed at the API (not in any key yet) */
-    struct { u64 es, gs; u32 es_nvgpr, es_nuser, gs_nvgpr, gs_nuser, oprim, ninst, mode, esgs, gsvs[5], so; } gsn;   /* audit w11: so = VGT_STRMOUT_CONFIG (GS stage registers dword 4) */   /* w60_214 (--ngf-gs): typed at the API (not in any key); gsvs = setGsVsRingItemSizes arguments (log only) */
+    struct { u64 es, gs; u32 es_nvgpr, es_nuser, gs_nvgpr, gs_nuser, oprim, ninst, mode, esgs, gsvs[5], so, so_size, so_stride, so_off; } gsn;   /* n453 (switch 0x873): stream-out buffer 0 - size / stride (setStreamoutBuffer) and start offset (streamoutBufferUpdate), in dwords */   /* audit w11: so = VGT_STRMOUT_CONFIG (GS stage registers dword 4) */   /* w60_214 (--ngf-gs): typed at the API (not in any key); gsvs = setGsVsRingItemSizes arguments (log only) */
     NgfStageUd ud[NGF_NSTAGE];
     u64 ce_wr_n, ce_wr_b, ce_dump_n, ce_dump_b, emb_n, emb_b;
     NgfDraw pend[NGF_PEND]; u32 npend, pad2;   /* draws recorded while the chunk was nearly full: their chunk is known at the next call */
@@ -701,6 +714,7 @@ static void ngf_syncpt(NgfCb *c, u32 why) {   /* audit w9 WAITBAR (--ngf-wait-ba
     d.xi = ngf_c5_syncpt(why); if (d.xi) ngf_rec_put(c, &d); else __atomic_add_fetch(&g_w9_wb[5], 1, __ATOMIC_RELAXED);
 }
 static int w9_flush_ev(u32 ev) { ev &= 0x3F; return ev == 0x07 || ev == 0x0F || ev == 0x10 || ev == 0x16 || ev == 0x2C || ev == 0x2E || ev == 0x31; }   /* CS / VS / PS partial flush, cache flush + inv, DB / CB meta, CB pixel data (E6's list) */
+static int n453_so_ent(u32 va) { return !NGF_SO_OFF(g_ngf_c5_probeps) && (va == 0x13980 || va == 0x157c0); }   /* n453 (agent GROUND, switch 0x873): setStreamoutBuffer, streamoutBufferUpdate recorded as state */
 static int w9_syncpt_ent(u32 va) { return va == 0x13640 || va == 0x13840 || va == 0x15980 || va == 0x137d0; }   /* fullBarrier, surfaceSync, flushCachesOrDbMeta, writeEvent */
 /* audit w12 (17 Dec): API argument census + two typed-state fixes, dev, all default OFF.
    --ngf-api-census (count only, nothing the game or the GPU sees changes): g_w12_ac[] counts the library-call arguments NGF drops today:
@@ -730,8 +744,26 @@ static void w12_report(void) {
 }
 static volatile u64 g_w47_dp[32];   /* w47 P52 (profile builds only, NGF_PROF): draw entry split, cycles - see ngf_draw / ngf_prof_report */
 static u32 g_w50_ddly;   /* w50 DRAWDELAY (--ngf-diag-drawdelay US, dev MEASUREMENT, OFF): a busy wait of US microseconds per draw call (sensitivity of the frame to per-draw recording cost) */
+/* n321 CARDREC (diagnostic build only, 23 Dec; user report D8 + Dr Hill book screenshots: old choice text stays under the new one = the dialogue cards are never
+   cleared in NGF). A card = a 512x512 RGBA16F colour target that a Scaleform pixel shader (0x10........) draws into. Once seen, EVERY draw call the game makes with
+   that memory bound as a colour target is logged here, at the API call, before NGF decides anything: shaders, colour mode, depth-clear flags, write mask, blend. */
+static volatile u64 g_n321_cb[8]; static volatile u32 g_n321_ncb, g_n321_cn; static volatile u64 g_n321_cc[6];
+static int n321_is_card(u64 base) { u32 n = g_n321_ncb; if (n > 8) n = 8; for (u32 i = 0; i < n; i++) if (g_n321_cb[i] == base) return 1; return 0; }
+static void n321_card_draw(const NgfSt *s, u8 kind, u32 count) {
+    int card = 0; if (s->rt[0] && n321_is_card(s->rt[0])) card = 1;
+    else if (s->rt[0] && s->rtw[0] == 512 && s->rth[0] == 512 && s->rtfmt[0] == UDR_FMT_R16G16B16A16_FLOAT && (s->ps >> 36) == 1) { u32 i = __atomic_fetch_add(&g_n321_ncb, 1, __ATOMIC_RELAXED); if (i < 8) g_n321_cb[i] = s->rt[0]; card = 1; }
+    else for (u32 i = 1; i < 4 && !card; i++) if (s->rt[i] && n321_is_card(s->rt[i])) card = 2;
+    if (!card) return; const NgfTs *t = &s->ts;
+    __atomic_add_fetch(&g_n321_cc[0], 1, __ATOMIC_RELAXED); if ((s->ps >> 36) == 1) __atomic_add_fetch(&g_n321_cc[1], 1, __ATOMIC_RELAXED); else if (t->dop & 0x1F) __atomic_add_fetch(&g_n321_cc[2], 1, __ATOMIC_RELAXED); else __atomic_add_fetch(&g_n321_cc[3], 1, __ATOMIC_RELAXED);
+    if (t->cb_mode != 1) __atomic_add_fetch(&g_n321_cc[4], 1, __ATOMIC_RELAXED); if (!s->ps) __atomic_add_fetch(&g_n321_cc[5], 1, __ATOMIC_RELAXED);
+    u32 i = __atomic_fetch_add(&g_n321_cn, 1, __ATOMIC_RELAXED); if (i >= 240 && (i % 4000) >= 16) return;
+    say("  n321 CARD draw flip "); say_dec((i64)g_ngf_flips); say(card == 2 ? " (card not target 0)" : ""); say(" kind "); say_dec(kind); say(" count "); say_dec(count); say(" vs "); say_hex(s->vs); say(" ps "); say_hex(s->ps);
+    say(" rt0 "); say_hex(s->rt[0]); say(" "); say_dec(s->rtw[0]); say("x"); say_dec(s->rth[0]); say(" fmt "); say_dec(s->rtfmt[0]); say(" rt1 "); say_hex(s->rt[1]); say(" depth "); say_hex(s->depth);
+    say(" cb_mode "); say_dec(t->cb_mode); say(" cb_bad "); say_dec(t->cb_bad); say(" dop "); say_dec(t->dop); say(" wmask "); say_dec(t->wmask[0]); say(" blend "); say_dec(t->bl_en[0]);
+    if (t->bl_en[0]) { say(" "); say_dec(t->bl_sc[0]); say("/"); say_dec(t->bl_dc[0]); say("/"); say_dec(t->bl_oc[0]); say(" a "); say_dec(t->bl_sa[0]); say("/"); say_dec(t->bl_da[0]); say("/"); say_dec(t->bl_oa[0]); }
+    say(" ztest "); say_dec(t->z_test); say(" zwrite "); say_dec(t->z_write); say(" stencil "); say_dec(t->st_en); say(" topo "); say_dec(t->topo); say(" topo_ok "); say_dec(t->topo_ok); say(" stages_bad "); say_dec(t->stages_bad); say("\n"); }
 static void ngf_draw(NgfCb *c, u8 kind, u32 count, u32 off, u64 iaddr) {
-    NgfSt *s = &c->st; NgfDraw d;
+    NgfSt *s = &c->st; NgfDraw d; n321_card_draw(s, kind, count);   /* n321 CARDREC (diagnostic) */
     if (g_w50_ddly) { u64 t0 = plat_ticks(), lim = (u64)g_w50_ddly * plat_ticks_per_sec() / 1000000ull; while (plat_ticks() - t0 < lim) __builtin_ia32_pause(); }
     if (g_ngf_aamask && s->aamask_set) {   /* w50 S1: on a single-sample target the mask selects which pixels of every 2x2 quad are covered */
         u64 m = s->aamask; u32 q = (u32)((m & 0xffff) != 0) | (u32)(((m >> 16) & 0xffff) != 0) << 1 | (u32)(((m >> 32) & 0xffff) != 0) << 2 | (u32)(((m >> 48) & 0xffff) != 0) << 3;
@@ -1018,6 +1050,30 @@ static int ngf_r2_find(u64 addr, u64 bytes, u64 *gseq, u64 *base) {   /* R2: the
    is written when the GPU runs the list); the payload is the game's own data, given to the API before the draw. No CE model. */
 typedef struct { u64 cb, a[5], draws; } NgfDmaP;   /* w60_160 (--ngf-c5-dmaprobe): esi, rdx, ecx, r8, r9 as the game passed them */
 static NgfDmaP g_ngf_dmap[64]; static volatile u32 g_ngf_ndmap, g_ngf_ndma_all;
+/* n320 DMAHIST (diagnostic build only, 23 Dec; user report D8): every dmaData call of the game by destination kind, and for MEMORY destinations a table by
+   (destination address, bytes, source kind): count, first / last flip, last source word. Measurement only - nothing is executed from it. Question: does the
+   game clear render-target memory (the dialogue cards at 0x237600000 / 0x237800000) with a GPU memory fill that NGF does not replay? */
+typedef struct { u64 dst, src; u32 bytes, dsel, ssel, n, f0, f1; } N320Dma;
+static N320Dma g_n320_dma[384]; static volatile u32 g_n320_dman, g_n320_dmalk; static volatile u64 g_n320_dmac[8];
+/* n320 RTINFO (diagnostic): the colour-target descriptors the game binds (setRenderTarget's register words: 4 = CB_COLOR_INFO with FAST_CLEAR bit 13, COMPRESSION bit 14,
+   BLEND_CLAMP bit 15, BLEND_BYPASS bit 16; 7 = CMASK address >> 8; 11 / 12 = clear words) for the dialogue cards and for every target with one of those bits set. */
+typedef struct { u32 w[13], n, f0, f1; } N320Rt; static N320Rt g_n320_rt[192]; static volatile u32 g_n320_rtn, g_n320_rtlk; static volatile u64 g_n320_rtc[4];
+static void n320_rt_note(const u32 *rt) {
+    if (!rt || !rt[0]) return; u64 base = (u64)rt[0] << 8; u32 bits = (rt[4] >> 13) & 0xF, card = base == 0x237600000ull || base == 0x237800000ull || n321_is_card(base);
+    __atomic_add_fetch(&g_n320_rtc[0], 1, __ATOMIC_RELAXED); if (bits & 1) __atomic_add_fetch(&g_n320_rtc[1], 1, __ATOMIC_RELAXED); if (bits & 8) __atomic_add_fetch(&g_n320_rtc[2], 1, __ATOMIC_RELAXED);
+    if ((!card && !bits) || !mem_ok((u64)rt, 52)) return; u32 fl = (u32)g_ngf_flips; while (__atomic_exchange_n(&g_n320_rtlk, 1, __ATOMIC_ACQUIRE)) {}
+    u32 n = g_n320_rtn, i = 0; for (; i < n; i++) if (g_n320_rt[i].w[0] == rt[0] && g_n320_rt[i].w[4] == rt[4] && g_n320_rt[i].w[7] == rt[7] && g_n320_rt[i].w[1] == rt[1]) break;
+    if (i == n && n < 192) { for (u32 k = 0; k < 13; k++) g_n320_rt[n].w[k] = rt[k]; g_n320_rt[n].n = 0; g_n320_rt[n].f0 = fl; g_n320_rtn = n + 1; }
+    if (i < 192) { g_n320_rt[i].n++; g_n320_rt[i].f1 = fl; } else __atomic_add_fetch(&g_n320_rtc[3], 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_n320_rtlk, 0, __ATOMIC_RELEASE); }
+static void n320_dma_note(u32 dsel, u64 dst, u32 ssel, u64 src, u32 bytes) {
+    u32 dk = dsel & 3, mem = dk == 0 || dk == 3; __atomic_add_fetch(&g_n320_dmac[mem ? 0 : dk == 1 ? 1 : 2], 1, __ATOMIC_RELAXED); if (!mem) return;
+    __atomic_add_fetch(&g_n320_dmac[(ssel & 3) == 2 ? 4 : 5], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_n320_dmac[(ssel & 3) == 2 ? 6 : 7], bytes, __ATOMIC_RELAXED);
+    u32 fl = (u32)g_ngf_flips; while (__atomic_exchange_n(&g_n320_dmalk, 1, __ATOMIC_ACQUIRE)) {}
+    u32 n = g_n320_dman, i = 0; for (; i < n; i++) if (g_n320_dma[i].dst == dst && g_n320_dma[i].bytes == bytes && g_n320_dma[i].ssel == ssel) break;
+    if (i == n && n < 384) { g_n320_dma[n].dst = dst; g_n320_dma[n].bytes = bytes; g_n320_dma[n].ssel = ssel; g_n320_dma[n].dsel = dsel; g_n320_dma[n].f0 = fl; g_n320_dma[n].n = 0; g_n320_dman = n + 1; }
+    if (i < 384) { g_n320_dma[i].n++; g_n320_dma[i].f1 = fl; g_n320_dma[i].src = src; } else __atomic_add_fetch(&g_n320_dmac[3], 1, __ATOMIC_RELAXED);
+    __atomic_store_n(&g_n320_dmalk, 0, __ATOMIC_RELEASE); }
 static volatile u64 g_ngf_cep[4];   /* resolved, differ from the destination memory, not resolvable (destination memory used), dump record replaced */
 static int ngf_r2_payload(u64 gseq, u32 boff, u32 dw, u32 *w) {
     const NgfDRec *r = &g_ngf_dr[gseq & (NGF_DR_N - 1)];
@@ -1117,7 +1173,8 @@ static void ngf_probe_do(u64 *P, u32 id, u32 drf) {
     case K_STENOP: TY(ngf_ty_stenop(&s->ts, a1)); break;
     case K_DCLEAR: TY(s->ts.dclear = (u32)P[0]); break;
     case K_SCLEAR: TY(s->ts.sclear = (u8)a1); break;
-    case K_RT: { const u32 *rt = (const u32 *)P[32 + R_DX]; if (a1 < 8) { KSET(s->rt[a1], rt && rt[0] ? (u64)rt[0] << 8 : 0, KA);
+    case K_RT: { const u32 *rt = (const u32 *)P[32 + R_DX]; n320_rt_note(rt);   /* n320 RTINFO (diagnostic) */
+        if (a1 < 8) { KSET(s->rt[a1], rt && rt[0] ? (u64)rt[0] << 8 : 0, KA);
         u32 tw = 0, th = 0; if (rt && rt[0]) { tw = ((rt[1] & 0x7FF) + 1) * 8; th = (u32)((((u64)(rt[2] & 0x3FFFFF) + 1) * 64) / tw); }   /* w60_130: typed size */
         s->rtw[a1] = tw; s->rth[a1] = th;
         if (g_ngf_c5_frame) KSET(s->rtfmt[a1], rt && rt[0] ? udr_cb_format(rt[4]) : 0, KA);
@@ -1188,15 +1245,18 @@ static void ngf_probe_do(u64 *P, u32 id, u32 drf) {
     case K_POFFSET: KSET(s->po_scale, (u32)P[0], KD); KSET(s->po_off, (u32)P[2], KD); KSET(s->po_set, 1u, KD); break;
     case K_PRIMSETUP: TY(ngf_ty_su(&s->ts, a1)); break;
     case K_CS: { const u32 *r = (const u32 *)P[32 + R_SI]; ngf_ty_cs(&s->cs, r && mem_ok((u64)r, 28) ? r : 0); break; }   /* C5 compute: typed at the call */
-    case K_ARGC: if (id >= NGF_NENT - NGF_NARGC && (g_ngf_argc || g_ngf_lmeas)) ngf_argc_note(id - (NGF_NENT - NGF_NARGC), P[32 + R_SI], P[32 + R_DX], P[32 + R_CX]);   /* w46_m9_18: counts only */
+    case K_ARGC: if (!NGF_SO_OFF(g_ngf_c5_probeps)) { u32 va_ = g_ngf_ent[id].va; if (va_ == 0x13980 && a1 == 0) { s->gsn.so_size = a2; s->gsn.so_stride = a3; } else if (va_ == 0x157c0 && a1 == 0) s->gsn.so_off = a2; }   /* n453: stream-out buffer 0 */
+        if (id >= NGF_NENT - NGF_NARGC && (g_ngf_argc || g_ngf_lmeas)) ngf_argc_note(id - (NGF_NENT - NGF_NARGC), P[32 + R_SI], P[32 + R_DX], P[32 + R_CX]);   /* w46_m9_18: counts only */
         if (g_ngf_w9wb && g_ngf_c5_frame) { u32 va_ = g_ngf_ent[id].va; if (va_ == 0x13840) ngf_syncpt(c, 3); else if (va_ == 0x15980) ngf_syncpt(c, 4); else if (va_ == 0x137d0 && w9_flush_ev(a1)) ngf_syncpt(c, 5); }   /* audit w9 WAITBAR */
         break;
     case K_DISPATCH: if (g_ngf_c5_frame) ngf_dispatch(c, a1, a2, a3); break;
-    case K_DMA: if (g_ngf_s0) s0_ngf_dma(a1, P[32 + R_DX], a3);   /* w46_1 S0: dmaData(cb, dst select, dst, src select, ...) */
+    case K_DMA: n320_dma_note(a1, P[32 + R_DX], a3, P[32 + R_R8], (u32)P[32 + R_R9]);   /* n320 DMAHIST (diagnostic) */
+        if (g_ngf_s0) s0_ngf_dma(a1, P[32 + R_DX], a3);   /* w46_1 S0: dmaData(cb, dst select, dst, src select, ...) */
         if (g_ngf_c5_append && g_ngf_c5_frame && a1 == 1 && a3 == 2) ngf_cfill(c, P[32 + R_DX], (u32)P[32 + R_R8], (u32)P[32 + R_R9]);   /* w60_163: a fill of counter memory with immediate data (typed args: kind 1 = counters, 2 = immediate) */
         if (g_ngf_c5_dmaprobe && __atomic_load_n(&g_ngf_c5_win, __ATOMIC_ACQUIRE)) { __atomic_add_fetch(&g_ngf_ndma_all, 1, __ATOMIC_RELAXED);   /* w60_160: log only */
         u32 i = __atomic_fetch_add(&g_ngf_ndmap, 1, __ATOMIC_RELAXED); if (i < 64) { NgfDmaP *d = &g_ngf_dmap[i]; d->cb = cb; d->a[0] = P[32 + R_SI]; d->a[1] = P[32 + R_DX]; d->a[2] = P[32 + R_CX]; d->a[3] = P[32 + R_R8]; d->a[4] = P[32 + R_R9]; d->draws = g_ngf_draws_total; } } break;
     case K_EOP: { u32 sel = (u32)P[32 + R_R8] & 7; u64 ea = P[32 + R_CX] & ~7ull, ev = P[32 + R_R9];
+        if PF_LBL() { u64 fa_ = w50_fence_arr(); if (fa_ && ea >= fa_ && ea < fa_ + 0x10000 && w50_cbr_ok(cb)) pf_lbl_mark(w50_cbr(cb, 0)); }   /* n407 PERF (switch 0x7f1 / 0x7f7): this chunk carries an end-of-pipe label in the array the CPU reads */
         if (g_ngf_w9la) { u64 ra_ = P[32 + R_CX]; if (sel == 1 && (ra_ & 7) == 4) { ea = ra_ & ~3ull; __atomic_add_fetch(&g_w9_la[0], 1, __ATOMIC_RELAXED); } else if (sel != 1 && (ra_ & 7)) __atomic_add_fetch(&g_w9_la[1], 1, __ATOMIC_RELAXED); }   /* audit w9 LBLALIGN */
         if (g_w50_tl_b) { u64 fa_ = w50_fence_arr(); if (fa_ && ea >= fa_ && ea < fa_ + 0x10000) { u32 nd_ = 0; if (s->cur_key) nd_ = g_ngf_list[s->cur_list].n; w50_ev(29, ((ea - fa_) / 8) | (u64)nd_ << 16 | (ev & 0xFFFFFFFFull) << 32, w50_cbr_ok(cb) ? w50_cbr(cb, 0) : 0); } }   /* a = slot | draws so far << 16 | value << 32, b = the chunk */   /* w50 TIMELINE: a fence-array EOP label at record time (slot | draws of this chunk so far << 16, value) */   /* w46 S2 (disassembly, NOTES 4 Dec): r8 = data selector, r9 = 64-bit immediate (was: r8 logged as the value) */
         ngf_sync(1, ea, sel == 1 ? (u32)ev : sel == 2 ? ev : 0xC10C000000000000ull | sel); if (g_ngf_sync_log) s2_ngf(S2_LABEL_EOP, cb, ea, ev, sel, 0, 0, sel == 1 ? 4 : 8); { u32 sel_ = sel; W47_JS(1, ea); } if (g_w47_rl) { __atomic_add_fetch(&g_w47_sy[1], 1, __ATOMIC_RELAXED); __atomic_add_fetch(&g_w47_sy[4 + (sel & 3)], 1, __ATOMIC_RELAXED); } if (g_ngf_s4) s4_ngf(S2_LABEL_EOP, cb, ea, ev, sel, 0, 0, sel == 1 ? 4 : 8, 0); break; }   /* w46 M11 */
@@ -1521,7 +1581,7 @@ static void ngf_install(Module *m, u8 *limit) {
         u32 va = g_ngf_ent[k].va; u8 *p = m->base + va;
         if (g_nlib_ndw[k]) {   /* w50 stage 1: a replacing entry - jmp to a stub that records, keeps the allocation contract and returns to the caller */
             u8 kd = g_ngf_ent[k].kind;
-            g_nlib_rec[k] = !((kd == K_DMA && !g_ngf_c5_dmaprobe && !g_ngf_c5_append && !g_ngf_s0) || (kd == K_FULLBAR && !g_ngf_sync_log && !g_ngf_w9wb) || (kd == K_ARGC && !g_ngf_argc && !g_ngf_lmeas && !(g_ngf_w9wb && w9_syncpt_ent(va)))
+            g_nlib_rec[k] = !((kd == K_DMA && !g_ngf_c5_dmaprobe && !g_ngf_c5_append && !g_ngf_s0) || (kd == K_FULLBAR && !g_ngf_sync_log && !g_ngf_w9wb) || (kd == K_ARGC && !g_ngf_argc && !g_ngf_lmeas && !(g_ngf_w9wb && w9_syncpt_ent(va)) && !n453_so_ent(va))
                               || (kd == K_AAMASK && !g_ngf_aamask && !g_ngf_argc && !g_ngf_lmeas) || ((kd == K_LS || kd == K_HS) && !g_ngf_c5_tess) || (kd >= K_ES && kd <= K_GSVSIS && !g_ngf_gs));
             if (w + 512 > limit || (u64)va + 16 > m->size) { g_ngf_refused++; say("  NGF native lib: entry "); say_hex(va); say(" not installed (no stub space)\n"); continue; }
             u8 *st = w; w = probe_emit_stub(w, (u32)k, p, 0, 0, (void *)&ngf_nlib_entry);
@@ -1529,7 +1589,7 @@ static void ngf_install(Module *m, u8 *limit) {
             g_ngf_inst_ok[k] = 1; g_ngf_ninst++; g_nlib_n[3]++; continue; }
         if (g_ngf_ent[k].kind == K_DMA && !g_ngf_c5_dmaprobe && !g_ngf_c5_append && !g_ngf_s0) continue;   /* w46_1: also for --ngf-s0 */
         if (g_ngf_ent[k].kind == K_FULLBAR && !g_ngf_sync_log && !g_ngf_w9wb) continue;   /* w46 S2; audit w9 WAITBAR */
-        if (g_ngf_ent[k].kind == K_ARGC && !g_ngf_argc && !g_ngf_lmeas && !(g_ngf_w9wb && w9_syncpt_ent(va))) continue;   /* w46_m9_18; w50 stage 0; audit w9 WAITBAR */
+        if (g_ngf_ent[k].kind == K_ARGC && !g_ngf_argc && !g_ngf_lmeas && !(g_ngf_w9wb && w9_syncpt_ent(va)) && !n453_so_ent(va)) continue;   /* w46_m9_18; w50 stage 0; audit w9 WAITBAR */
         if (g_ngf_ent[k].kind == K_AAMASK && !g_ngf_aamask && !g_ngf_argc && !g_ngf_lmeas) continue;   /* w50 S1 */
         if ((g_ngf_ent[k].kind == K_LS || g_ngf_ent[k].kind == K_HS) && !g_ngf_c5_tess) continue;
         if (g_ngf_ent[k].kind >= K_ES && g_ngf_ent[k].kind <= K_GSVSIS && !g_ngf_gs) continue;   /* w60_214 */   /* w60_186 */   /* w60_163: also for --ngf-c5-append */   /* w60_160: only with --ngf-c5-dmaprobe */

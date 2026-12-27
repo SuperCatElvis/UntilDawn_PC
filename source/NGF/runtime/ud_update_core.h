@@ -393,6 +393,8 @@ static int up_policy(const char *rel, char *why, int whyn) {
         const char *cp = "compat/"; int m = 1; for (int k = 0; k < 7; k++) if (up_lc(rel[k]) != cp[k]) { m = 0; break; }
         if (m) { if (up_ends_i(rel, ".exe") || up_ends_i(rel, ".txt") || up_ends_i(rel, ".md") || up_ends_i(rel, ".bat")) return 1;
                  up_cpy(why, "not a program file", whyn); return 0; }
+        const char *sp = "shader_seed/"; m = 1; for (int k = 0; k < 12; k++) if (up_lc(rel[k]) != sp[k]) { m = 0; break; }
+        if (m && up_ends_i(rel, ".bin")) return 1;
     }
     up_cpy(why, "not in a program folder", whyn); return 0;
 }

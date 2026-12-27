@@ -18,7 +18,7 @@
      bounds   fixed record ring + payload ring; a full ring waits (bounded) for the completion thread; a timeout drops the record and is
               a counted validation failure; frames in flight: the flip call waits while more than nmax flips are incomplete.
    Shutdown: sc_shutdown waits (bounded) for in-flight work, then stops the thread; records still pending are counted, never written later. */
-enum { SC_REC_N = 1u << 16, SC_PAY_N = 4u << 20, SC_PT_N = 1u << 15, SC_SORT_N = 8192 };
+enum { SC_REC_N = 1u << 16, SC_PAY_N = 4u << 20, SC_PT_N = 1u << 18, SC_SORT_N = 8192 };
 enum { SC_LABEL_EOP = 1, SC_LABEL_EOS, SC_DATA, SC_WAIT, SC_BARRIER, SC_FLIP, SC_KN };   /* = S2_* kinds (ngf_s0.c) */
 enum { SCS_FREE, SCS_REC, SCS_SUB, SCS_MK, SCS_DONE, SCS_DROP, SCS_SKIP, SCS_EMK };   /* SCS_EMK: w50 EARLYLBL - completes with an early tag (mk), not with the frame's marker */
 typedef struct {
@@ -47,13 +47,17 @@ typedef struct {
     u64 t_wb_stall, t_wait, t_flip_wait, t_wb_open; volatile u32 exiting; u64 n_flip_exit;   /* w46_m9_3: program exit begun (e5_finish) / flip waits ended by it */                  /* w46_m9 (read by --ngf-flog): summed host wait ticks - labels held for write-back,
                                                                waitOnAddress host waits, flip call waiting on frames in flight (atomic adds) */
     u64 n_emk, n_ewr, n_eheld, n_ewbw;                              /* w50 EARLYLBL: records marked early, written early, early steps held behind an older frame value */
+    u32 supersede; u64 n_rearm, n_super, n_super_fix; const ScRec *volatile storing;   /* n467: storing = the label record whose store is in progress (set and tested under the lock) */
+                               /* n466 SUPERSEDE (agent GROUND, dev, OFF): see sc_superseded */
     u32 prodchk; u64 n_wait_prodcpu;                                /* audit w9 PRODCHK (dev, OFF): waits on an NGF-produced address with no producer pending -> host-checked */
     u32 *sidx, *scnt, *sord;                                /* completion-thread scratch (counting sort by submission serial) */
 } ScCore;
 static void sc_lock(ScCore *c) { while (__atomic_exchange_n(&c->lk, 1, __ATOMIC_ACQUIRE)) __builtin_ia32_pause(); }
+/* REGRESSION GUARD LBL: lights wrong after a camera cut. Cause: older completion label delivered after the game re-armed it. Fixed: n466/n467. Check beth_cut,lodge_cut before changing this (guards.py). */
 static void sc_unlock(ScCore *c) { __atomic_store_n(&c->lk, 0, __ATOMIC_RELEASE); }
+static int sc_superseded(ScCore *c, const ScRec *q);   /* n466 */
 static u64 sc_ms(ScCore *c, u64 t0) { u64 t = c->cb.ticks(c->cb.u); return c->cb.tps ? (t - t0) * 1000 / c->cb.tps : 0; }
-static u32 sc_pt_slot(ScCore *c, u64 a) { u32 h = (u32)(((a >> 2) * 0x9E3779B97F4A7C15ull) >> 49), i;   /* SC_PT_N = 2^15 */
+static u32 sc_pt_slot(ScCore *c, u64 a) { u32 h = (u32)(((a >> 2) * 0x9E3779B97F4A7C15ull) >> 46), i;   /* SC_PT_N = 2^18 */
     for (i = 0; i < SC_PT_N; i++, h = (h + 1) & (SC_PT_N - 1)) if (!c->pta[h] || c->pta[h] == a) return h; return ~0u; }
 static int sc_cmp(u32 f, u32 v, u32 ref) { switch (f & 7) { case 0: return 1; case 1: return v < ref; case 2: return v <= ref; case 3: return v == ref; case 4: return v != ref; case 5: return v >= ref; case 6: return v > ref; } return 0; }
 /* setup: all memory is supplied by the caller (calloc'ed: r SC_REC_N, pay SC_PAY_N, pta SC_PT_N u64, scr 3 * SC_SORT_N u32) */
@@ -64,9 +68,13 @@ static void sc_init(ScCore *c, const ScCb *cb, ScRec *r, u8 *pay, u64 *pta, u32 
     __atomic_store_n(&c->run, 1, __ATOMIC_RELEASE);
 }
 /* producer: one record at the library call (game threads). src = writeData's source (n dwords), copied now. 0 = dropped (counted). */
+/* REGRESSION GUARD LBL: lights wrong after a camera cut. Cause: older completion label delivered after the game re-armed it. Fixed: n466/n467. Check beth_cut,lodge_cut before changing this (guards.py). */
 static int sc_rec(ScCore *c, u32 kind, u64 chunk, u64 addr, u64 val, u32 sel, u32 mask, u32 ref, u32 n, const void *src) {
     if (!__atomic_load_n(&c->run, __ATOMIC_ACQUIRE) || __atomic_load_n(&c->stop, __ATOMIC_ACQUIRE)) return 0;
     u32 pb = kind == SC_DATA && src ? n * 4 : 0; u64 t0 = 0; int waited = 0;
+    u32 rearm = 0, rnb = 0; u64 rcur = 0; const ScRec *rfix = 0;   /* n466 SUPERSEDE: the label does not hold this value at the call = the game has re-armed it on the CPU (LabelMarkBusy) since any earlier signal of the same value */
+    if (c->supersede && (kind == SC_LABEL_EOP || kind == SC_LABEL_EOS) && addr && !(kind == SC_LABEL_EOP && (sel == 3 || sel == 4))) { u32 nb_ = kind == SC_LABEL_EOS ? 4 : sel == 1 ? 4 : 8;
+        if (c->cb.mem_ok(c->cb.u, addr, nb_)) { rnb = nb_; rcur = nb_ == 8 ? *(volatile const u64 *)addr : *(volatile const u32 *)addr; rearm = nb_ == 8 ? rcur != val : (u32)rcur != (u32)val; } }
     for (;;) {
         sc_lock(c);
         int rfull = c->h - c->lo >= SC_REC_N, pfull = pb && (pb > SC_PAY_N / 4 || c->ph + pb - c->pt > SC_PAY_N);
@@ -80,6 +88,10 @@ static int sc_rec(ScCore *c, u32 kind, u64 chunk, u64 addr, u64 val, u32 sel, u3
     ScRec *q = &c->r[c->h % SC_REC_N];
     q->kind = kind; q->chunk = chunk; q->addr = addr; q->val = val; q->sel = sel; q->mask = mask; q->ref = ref; q->n = n; q->ser = 0; q->mk = 0;
     q->t_call = c->cb.ticks(c->cb.u); q->t_sub = 0; q->age = c->age_now; q->pabs = c->ph; q->fl = 0;
+    if (rearm) { q->fl = 2; c->n_rearm++;   /* n466 (fl bit 0 is used by WAIT records only) */
+        /* n467: mark every older pending signal of the same label and value NOW (bit 2), under the lock the store tests it under; one whose store is already running is repaired below */
+        for (u32 i = c->lo; i != c->h; i++) { ScRec *p = &c->r[i % SC_REC_N];
+            if (p->addr == addr && p->kind == kind && p->sel == sel && p->val == val && (p->st == SCS_REC || p->st == SCS_SUB || p->st == SCS_MK || p->st == SCS_EMK)) { p->fl |= 4; if (c->storing == p) rfix = p; } } }
     if (pb) { u64 o = c->ph; if (o % SC_PAY_N + pb > SC_PAY_N) o += SC_PAY_N - o % SC_PAY_N;   /* no wrap inside one payload */
         if (o + pb - c->pt > SC_PAY_N) { sc_unlock(c); c->n_pay_fail++; return 0; }
         const u8 *s = (const u8 *)src; u8 *d = c->pay + o % SC_PAY_N; for (u32 i = 0; i < pb; i++) d[i] = s[i];
@@ -89,7 +101,11 @@ static int sc_rec(ScCore *c, u32 kind, u64 chunk, u64 addr, u64 val, u32 sel, u3
     q->st = kind == SC_FLIP ? SCS_SUB : SCS_REC; if (kind == SC_FLIP) { q->ser = ++c->ser; q->t_sub = q->t_call; c->flips_rec++; }
     if (kind < SC_KN) c->n_rec[kind]++;
     c->h++; if (c->h - c->lo > c->hw_live) c->hw_live = c->h - c->lo;
-    sc_unlock(c); return 1;
+    sc_unlock(c);
+    if (rfix) {   /* n467: that older store passed its test before this call and may land after the game's re-arm: wait for it, then put the game's own value back (= the store came first) */
+        while (__atomic_load_n(&c->storing, __ATOMIC_ACQUIRE) == rfix) __builtin_ia32_pause();
+        if ((rnb == 8 ? *(volatile const u64 *)addr : (u64)*(volatile const u32 *)addr) == (rnb == 8 ? val : (u64)(u32)val)) { c->cb.write(c->cb.u, addr, &rcur, rnb); c->n_super_fix++; } }
+    return 1;
 }
 /* the game submitted chunk (ngf_on_submit order); also ages out records whose chunk was never submitted (age = flips) */
 static void sc_submit(ScCore *c, u64 chunk) {
@@ -116,6 +132,7 @@ static void sc_mark_early(ScCore *c, u32 et, u32 ser) {
     sc_unlock(c);
 }
 /* completion thread: early records whose tag has completed and that no record submitted before them still waits for (SCS_MK), in (serial, record) order */
+/* REGRESSION GUARD LBL: lights wrong after a camera cut. Cause: older completion label delivered after the game re-armed it. Fixed: n466/n467. Check beth_cut,lodge_cut before changing this (guards.py). */
 static void sc_step_early(ScCore *c) {
     if (!c->cb.early_done) return;
     u32 d = c->cb.early_done(c->cb.u), n = 0;
@@ -136,7 +153,8 @@ static void sc_step_early(ScCore *c) {
         u32 nb = q->kind == SC_DATA ? q->n * 4 : q->kind == SC_LABEL_EOS ? 4 : q->sel == 1 ? 4 : 8;
         if (!q->addr || !nb || !c->cb.mem_ok(c->cb.u, q->addr, nb)) { c->n_skip_unmapped++; continue; }
         if (q->kind == SC_DATA) c->cb.write(c->cb.u, q->addr, c->pay + q->pabs % SC_PAY_N, nb);
-        else { u64 v64 = q->kind == SC_LABEL_EOP && (q->sel == 3 || q->sel == 4) ? c->cb.clock(c->cb.u) : q->val; c->cb.write(c->cb.u, q->addr, &v64, nb); }
+        else if (sc_superseded(c, q)) continue;   /* n466 */
+        else { u64 v64 = q->kind == SC_LABEL_EOP && (q->sel == 3 || q->sel == 4) ? c->cb.clock(c->cb.u) : q->val; c->cb.write(c->cb.u, q->addr, &v64, nb); __atomic_store_n(&c->storing, (const ScRec *)0, __ATOMIC_RELEASE); }
         c->n_wr[q->kind]++; c->n_ewr++; }
     sc_lock(c);
     for (u32 k = 0; k < n; k++) c->r[c->sidx[k] % SC_REC_N].st = SCS_DONE;
@@ -166,6 +184,13 @@ static u32 sc_exec_gate(ScCore *c) {
                     else if ((p->st == SCS_SUB || p->st == SCS_REC) && q->chunk && p->chunk == q->chunk && j - c->lo < i - c->lo) pend = 1; }   /* earlier in the same chunk */
                 if (pend) { c->n_wait_prod++; continue; }
                 c->n_wait_prodcpu++; }   /* falls through to the host check below */
+            /* REGRESSION GUARD PERF-PTFULL (n651): a full producer-address table must not turn a GPU-produced label into a CPU-written one: the
+               submitting thread then waits for work that only runs after this wait (2 s timeout each, user run n622: 123). Look at the pending records. */
+            else if (c->n_pt_full) { int pend = 0; for (u32 j = c->lo; j != c->h && !pend; j++) { const ScRec *p = &c->r[j % SC_REC_N];
+                    if (p->addr != q->addr || (p->kind != SC_LABEL_EOP && p->kind != SC_LABEL_EOS && p->kind != SC_DATA)) continue;
+                    if ((p->st == SCS_SUB || p->st == SCS_MK || p->st == SCS_EMK) && (int)(p->ser - q->ser) < 0) pend = 1;
+                    else if ((p->st == SCS_SUB || p->st == SCS_REC) && q->chunk && p->chunk == q->chunk && j - c->lo < i - c->lo) pend = 1; }
+                if (pend) { c->n_wait_prod++; continue; } }
             a = q->addr; m = q->mask; f = q->sel & 7; ref = q->ref; idx = i; found = 1; break; }
         sc_unlock(c);
         if (!found) break;
@@ -189,6 +214,28 @@ static void sc_flip_wait(ScCore *c) {
         c->cb.sleep_ms(c->cb.u, 1); }
     __atomic_add_fetch(&c->t_flip_wait, c->cb.ticks(c->cb.u) - t0, __ATOMIC_RELAXED);   /* w46_m9 (the timeout path now breaks to here; same effect: the game continues) */
 }
+/* n466 SUPERSEDE (agent GROUND, dev, OFF; set c->supersede): a label write W (address L, value V) that is about to be stored is skipped when a NEWER
+   record for the same L with the same V exists and the game had re-armed L on the CPU before that newer signal (its content was not V at that call).
+   Reason: the game stores "busy" into a label on the CPU (LabelMarkBusy) and then signals it; a signal of an older frame that completes AFTER that
+   store would overwrite "busy" with V, and a CPU wait for V passes although the newer frame's work has not completed (Until Dawn: the light
+   statistics label after a camera cut, where two consecutive frames signal the same value). On the console the same store order is a race that
+   the GPU normally wins (it reaches the older signal before the CPU records the next frame's); skipping W realises exactly that order: W landed
+   just before the CPU store. The newest pending write of an address is never skipped and V still arrives with the newer record, so a waiter for V
+   cannot be starved: while it waits, the game records nothing newer. Caller holds no lock. */
+/* REGRESSION GUARD LBL: lights wrong after a camera cut. Cause: older completion label delivered after the game re-armed it. Fixed: n466/n467. Check beth_cut,lodge_cut before changing this (guards.py). */
+static int sc_superseded(ScCore *c, const ScRec *q) {
+    if (!c->supersede || (q->kind != SC_LABEL_EOP && q->kind != SC_LABEL_EOS) || (q->kind == SC_LABEL_EOP && (q->sel == 3 || q->sel == 4))) return 0;
+    int hit = (q->fl & 4) != 0; sc_lock(c);   /* n467: bit 2 = marked when the newer signal was recorded */
+    hit = (q->fl & 4) != 0;
+    if (!hit) for (u32 i = c->lo; i != c->h; i++) { if (&c->r[i % SC_REC_N] != q) continue;
+        for (u32 j = i + 1; j != c->h; j++) { const ScRec *p = &c->r[j % SC_REC_N];
+            if (p->addr == q->addr && p->kind == q->kind && p->sel == q->sel && p->val == q->val && (p->fl & 2) && (p->st == SCS_REC || p->st == SCS_SUB || p->st == SCS_MK || p->st == SCS_EMK)) { hit = 1; break; } }
+        break; }
+    if (hit) { c->n_super++; if (c->cb.log && c->n_super <= 400) { char t_[96]; const char *x_ = "0123456789abcdef"; u32 n_ = 0; const char *p_ = "  n469 SKIP label 0x"; while (*p_) t_[n_++] = *p_++;   /* n469: every skipped write is named (address, value) */
+            for (int s_ = 44; s_ >= 0; s_ -= 4) t_[n_++] = x_[(q->addr >> s_) & 15]; p_ = " value 0x"; while (*p_) t_[n_++] = *p_++; for (int s_ = 28; s_ >= 0; s_ -= 4) t_[n_++] = x_[(q->val >> s_) & 15]; t_[n_++] = '\n'; t_[n_] = 0; c->cb.log(c->cb.u, t_); } }
+    else __atomic_store_n(&c->storing, q, __ATOMIC_RELEASE);   /* n467: test and "store in progress" under one lock */
+    sc_unlock(c); return hit;
+}
 static void sc_write_one(ScCore *c, const ScRec *q, u32 v) {
     if ((int)(c->cb.done(c->cb.u) - v) < 0) { c->n_early++; return; }   /* never before completion (by construction: 0) */
     if (q->kind == SC_FLIP) { c->cb.flip(c->cb.u, (u32)q->addr, q->val); __atomic_add_fetch(&c->flips_done, 1, __ATOMIC_ACQ_REL); c->n_wr[SC_FLIP]++; return; }
@@ -196,7 +243,8 @@ static void sc_write_one(ScCore *c, const ScRec *q, u32 v) {
     u32 nb = q->kind == SC_DATA ? q->n * 4 : q->kind == SC_LABEL_EOS ? 4 : q->sel == 1 ? 4 : 8;
     if (!q->addr || !nb || !c->cb.mem_ok(c->cb.u, q->addr, nb)) { c->n_skip_unmapped++; return; }
     if (q->kind == SC_DATA) c->cb.write(c->cb.u, q->addr, c->pay + q->pabs % SC_PAY_N, nb);
-    else { u64 v64 = q->kind == SC_LABEL_EOP && (q->sel == 3 || q->sel == 4) ? c->cb.clock(c->cb.u) : q->val; c->cb.write(c->cb.u, q->addr, &v64, nb); }
+    else if (sc_superseded(c, q)) return;   /* n466 */
+    else { u64 v64 = q->kind == SC_LABEL_EOP && (q->sel == 3 || q->sel == 4) ? c->cb.clock(c->cb.u) : q->val; c->cb.write(c->cb.u, q->addr, &v64, nb); __atomic_store_n(&c->storing, (const ScRec *)0, __ATOMIC_RELEASE); }
     c->n_wr[q->kind]++;
     u64 t = c->cb.ticks(c->cb.u), l = q->t_sub && t > q->t_sub ? t - q->t_sub : 0; if (l > c->lat_max) c->lat_max = l; c->lat_sum += l; c->lat_n++;
 }

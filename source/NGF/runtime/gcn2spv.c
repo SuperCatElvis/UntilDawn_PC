@@ -209,6 +209,7 @@ typedef struct {
     u32 helper_fc;            /* t154 experiment (g2s_gs_fc): SPIR-V function control of the E6 memory helpers */
     int vrel_lo1, vrel_n; u32 vrel_arr;   /* t156: VGPRs vrel_lo1 - 1 .. that V_MOVREL* may address live in one array (vrel_arr, vrel_n + 1 entries: the last is a sink) */
     u32 gs_hl, gs_hh;         /* t154 experiment (g2s_gs_hoist): the ring base noted in the geometry header, loaded once at the start of main */
+    int gsn_so;   /* n453: this native geometry stage also writes its emitted position components to the stream-out buffer (binding G2S_SO_BINDING) */
     u32 gsn_var[4]; int gsn_on, gsn_n;   /* t158: the ring V# last noted in the geometry header (its SGPR variables), valid until a label or a write to them / EXEC */
     u32 regions_var, t_regions_ptr_u64, t_ub_u32;
     u32 tex_var[G2S_MAX_TEX], tex_type[G2S_MAX_TEX], img_type[G2S_MAX_TEX];
@@ -707,6 +708,7 @@ static void nat_wext(SB *s, int i, u32 pa, u32 pact, const NatPt *r) {
 static void emit_native_mem_helpers(SB *s) {
     const G2SNative *n = s->nat; u32 U = s->t_u32, B = s->t_bool;
     for (int i = 0; i < n->nuse; i++) if (n->use[i].use == G2S_NU_BUFFER || n->use[i].use == G2S_NU_CBUF || n->use[i].use == G2S_NU_TABLE) nat_buf(s, n->use[i].binding);
+    if (s->gsn_so) nat_buf(s, G2S_SO_BINDING);   /* n453: the stream-out buffer gets the same ld / st helpers (bias / span table) as every buffer addressed by offset */
     u32 t_ld = ty(s, 33, 2, (u32[]){U, U}), t_st = ty(s, 33, 4, (u32[]){s->t_void, U, U, U});
     s->nat_biasv = 0;
     if (g2s_native_bias && s->nnatb > 0) {   /* P1b: the byte-bias table (read only) */
@@ -1167,6 +1169,7 @@ int g2s_gsn_copymap(const u32 *code, u32 ndw, u32 *maxv_io, u16 *map, u32 *npara
     for (int i = 0; i < 256; i++) { vk[i] = K_UNK; vv[i] = 0; }
     for (int i = 0; i < 4 + 4 * 32; i++) map[i] = G2S_GSN_NONE;
     *nparam = 0; *why = 0;
+    int so_seen = 0, so_x = 0; u32 so_c[4] = {0, 0, 0, 0};   /* n453: stream-out store (TBUFFER_STORE_FORMAT_XYZW of 4 loaded components) and the instructions that only compute its address / gate */
     u32 pc = 0, ncomp = 0, g = 0; int pos = 0;   /* g: gcd of the component byte offsets / 4 = maxv x 16 */
     while (pc / 4 < ndw) {
         GInst I; if (!g2s_decode1(code + pc / 4, ndw - pc / 4, pc, &I)) { *why = "copy VS: undecodable instruction"; return 0; }
@@ -1210,8 +1213,17 @@ int g2s_gsn_copymap(const u32 *code, u32 ndw, u32 *maxv_io, u16 *map, u32 *npara
                 else { *why = "copy VS: exported value not a component or 0 / 1"; return 0; } }
             if (o > 0 && (u32)o > *nparam) *nparam = (u32)o;
             continue; }
+        if (g2s_streq(n, "TBUFFER_STORE_FORMAT_XYZW") && I.enc == E_MTBUF) {   /* n453: the stream-out write of 4 consecutive registers */
+            u32 vd = (I.w1 >> 8) & 0xFF; if (so_seen || vd + 3 > 255) { *why = "copy VS: more than one stream-out store"; return 0; }
+            for (u32 i = 0; i < 4; i++) { if (vk[vd + i] != K_COMP) { *why = "copy VS: stream-out data not loaded components"; return 0; } so_c[i] = vv[vd + i]; }
+            so_seen = 1; continue; }
+        if (g2s_streq(n, "V_MBCNT_LO_U32_B32") || g2s_streq(n, "V_MBCNT_HI_U32_B32") || g2s_streq(n, "S_BFE_U32") || g2s_streq(n, "V_CMP_GT_U32") || g2s_streq(n, "S_AND_SAVEEXEC_B64")
+            || g2s_streq(n, "S_CBRANCH_EXECZ") || g2s_streq(n, "S_LSHL_B32") || g2s_streq(n, "S_MOV_B64")) { so_x = 1;   /* n453: stream-out index / gate arithmetic; a vector result makes its register unknown */
+            if (I.enc == E_VOP2 && !g2s_starts(n, "V_CMP")) vk[(I.w0 >> 17) & 0xFF] = K_UNK; else if (I.enc == E_VOP3 && !g2s_starts(n, "V_CMP")) vk[I.w0 & 0xFF] = K_UNK;
+            continue; }
         *why = "copy VS: instruction outside a plain copy"; return 0;
     }
+    if (so_x && !so_seen) { *why = "copy VS: instruction outside a plain copy"; return 0; }
     if (!pos) { *why = "copy VS: no position export"; return 0; }
     /* the component stride: maxv x 64 bytes (from the program's own offsets; a caller-given maxv when it reads only component 0) */
     u32 st4 = g ? g : *maxv_io * 16;
@@ -1222,6 +1234,8 @@ int g2s_gsn_copymap(const u32 *code, u32 ndw, u32 *maxv_io, u16 *map, u32 *npara
         if (m % st4) { *why = "copy VS: component offset not a multiple of the stride"; return 0; }
         map[i] = (u16)(m / st4); if ((u32)map[i] >= 64) { *why = "copy VS: component >= 64"; return 0; } if ((u32)map[i] + 1 > ncomp) ncomp = (u32)map[i] + 1; }
     if (!ncomp) { *why = "copy VS: no components read"; return 0; }
+    if (so_seen) { for (u32 i = 0; i < 4; i++) if (so_c[i] % st4 || so_c[i] / st4 != (u32)map[i]) { *why = "copy VS: stream-out data is not the exported position"; return 0; }
+        *nparam |= G2S_GSN_SO; }
     return (int)ncomp;
 }
 /* w60_214: dwords an ES program writes per vertex (its MUBUF stores at constant instruction offsets; the offset SGPR is 0 natively); 0 = not mapped */
@@ -1283,6 +1297,7 @@ static void snap_desc(SState *t, const GInst *I, GDesc *d) {
 /* decoded shader code + loop analysis, per code address. Shader code does not change between draws, so it is decoded
    once; each use re-reads the code in one piece and compares a hash (the game could load other code at that address). */
 static int ss_may_change(const GInst *I);
+volatile unsigned g_g2s_loops_over;   /* n363 limits ledger (ngf_lim.c) */
 enum { CODE_N = 8192, CODE_WAYS = 8, MAXLOOP = 32 };   /* 1024 sets of 8, by code address */
 typedef struct { u64 addr; u32 len; u64 h; int n; GInst *ins; int nlp; u32 lp_t[MAXLOOP], lp_b[MAXLOOP]; u8 lp_w[MAXLOOP][128]; int lp_wl[MAXLOOP]; } CodeEnt;
 static CodeEnt *g_code; static int g_code_clock;
@@ -1311,7 +1326,7 @@ static const CodeEnt *code_get(const G2SIn *in) {
         GInst P; if (!g2s_decode1(w2, 2, ppc, &P)) break;
         P.desc = -1; P.fold = -1; P.ssx = (u8)ss_may_change(&P);
         ppc += 4u * P.n; pre[np++] = P;
-        u32 tg; if (g2s_branch_target(&P, &tg)) { if (tg > pmax) pmax = tg; if (tg <= P.pc && C->nlp < MAXLOOP) { C->lp_t[C->nlp] = tg; C->lp_b[C->nlp] = P.pc; C->nlp++; } }
+        u32 tg; if (g2s_branch_target(&P, &tg)) { if (tg > pmax) pmax = tg; if (tg <= P.pc && C->nlp < MAXLOOP) { C->lp_t[C->nlp] = tg; C->lp_b[C->nlp] = P.pc; C->nlp++; } else if (tg <= P.pc) __atomic_add_fetch(&g_g2s_loops_over, 1, __ATOMIC_RELAXED); }
         if (P.enc == E_SOPP && P.op == 1 && ppc > pmax) { ended = 1; break; }
     }
     if (!ended) return 0;
@@ -1371,6 +1386,7 @@ static void ss_merge(SState *d, const SState *b) {
 static unsigned long long g2s_n_taint_unfold; unsigned long long g2s_n_taint_unfold_get(void);
 unsigned long long g2s_n_taint_unfold_get(void) { return g2s_n_taint_unfold; }
 /* (declared above) */ //   /* w2: scalar loads left to the GPU because an earlier load of the shader was over a GPU write in flight */
+/* REGRESSION GUARD D16: missing / black ground. Cause: tessellation layout refused (33,900 draws). Fixed: n450. Check stranger_cut,ch1_cut before changing this (guards.py). */
 static int g2s_load(const G2SIn *in, G2SOut *out, GInst *ins, GDesc *descs, int *nins, int *ndesc) {
     int gw_taint = 0;   /* w2: see the fold decision below */
     static SState join_st[G2S_MAXJOIN]; u32 join_pc[G2S_MAXJOIN]; int njoin = 0, fall = 1;
@@ -2256,6 +2272,7 @@ static u32 sel_comp(SB *s, u32 sel, const u32 *c) {   /* V#/T# dst_sel: 0 -> 0, 
    time from the V# in the instruction's SGPRs. Ring offsets follow the CI rule (swizzled: soffset + ((index / IS) * stride +
    (offset / ES) * ES) * IS + (index % IS) * ES + offset % ES, index = VGPR index + lane with ADD_TID; not swizzled: soffset +
    offset + index * stride); ring accesses have no range check. Other accesses are those of em_buffer. */
+/* REGRESSION GUARD D16: missing / black ground. Cause: tessellation layout refused (33,900 draws). Fixed: n450. Check stranger_cut,ch1_cut before changing this (guards.py). */
 static int em_gs_ring(EM *e, const GInst *I, int store, int cnt) {
     SB *s = e->s; u32 d = I->w0, w = I->w1, U = s->t_u32, B = s->t_bool, L = s->t_u64;
     int offen = (d >> 12) & 1, idxen = (d >> 13) & 1; u32 ioff = d & 0xFFF;
@@ -2420,6 +2437,11 @@ static int gsn_msg(EM *e, const GInst *I) {
                 if (m == G2S_GSN_ONE) v[i] = cf(s, 1.0f);
                 else if (m == G2S_GSN_ZERO || m == G2S_GSN_NONE || m >= in->gsn_ncomp) v[i] = cf(s, (m == G2S_GSN_NONE && i == 3) ? 1.0f : 0.0f);
                 else v[i] = as_f(s, ld(s, U, op1(s, &s->code, 65, s->t_pp_u32, 2, (u32[]){s->nt_pcv, E2(128, U, cu(s, (u32)m * mv), cc)}))); }
+            if (o == 0 && s->gsn_so) {   /* n453: stream-out - the raw position components of emitted vertex cc of input primitive p -> dwords (p x 3 + cc) x 4 .. + 3 of the window (48 bytes per input triangle, input order) */
+                int k_ = -1; for (int q = 0; q < s->nnatb; q++) if (s->nat_bnum[q] == G2S_SO_BINDING) k_ = q;
+                if (k_ < 0) nat_fail(s, "native geometry stage: stream-out buffer not declared");
+                else { u32 pb = E2(128, U, E2(132, U, bc(s, U, ld(s, s->t_i32, s->nt_pid)), cu(s, 16u * mv)), E2(132, U, cc, cu(s, 16)));
+                    for (u32 i = 0; i < 4; i++) op1(s, &s->code, 57, s->t_void, 4, (u32[]){s->nat_fst[k_], E2(128, U, pb, cu(s, 4 * i)), bc(s, U, v[i]), cu(s, 1)}); } }
             if (o == 0 && e->fix_z) v[2] = E2(133, F, E2(129, F, v[2], v[3]), cf(s, 0.5f));
             st(s, s->gsn_out[o], op1(s, &s->code, 80, s->t_v4f, 4, v)); }
         sb_op(&s->code, 218, 0, 0);   /* OpEmitVertex */
@@ -2429,6 +2451,7 @@ static int gsn_msg(EM *e, const GInst *I) {
     gate_end(s, lm);
     return 1;
 }
+/* REGRESSION GUARD D16: missing / black ground. Cause: tessellation layout refused (33,900 draws). Fixed: n450. Check stranger_cut,ch1_cut before changing this (guards.py). */
 static int em_buffer(EM *e, const GInst *I) {
     SB *s = e->s; const char *n = I->name; u32 d = I->w0, w = I->w1; u32 U = s->t_u32;
     if (e->in->exp_flags) {   /* diagnostic experiment */
@@ -3062,6 +3085,17 @@ static void wg_vote_init(EM *e) {   /* at shader start (uniform control flow): v
 /* ---- w60_190: native Vulkan tessellation stages (tess_mode 5 LS -> VS, 6 HS -> TCS, 7 DS -> TES; gcn2spv.h) ---- */
 static u32 nt_arr(SB *s, u32 elem, u32 n) { return ty(s, 28, 2, (u32[]){elem, cu(s, n)}); }
 static u32 nt_ncp(const G2SIn *in) { return in->tess_cp ? in->tess_cp : 3; }
+/* n450 (agent GROUND, D16): the second PS4 tessellation layout - the HS WRITES its own control points (the displaced terrain / snow of
+   Chapter 1 and the sanatorium approach: LS record 108 bytes, HS control point 112 bytes at LDS byte patches x cp x LS stride; the DS
+   reads those records, not the LS's). tess_flags bits 8-15 = the HS control-point stride / 4 (0 = the pass-through layout above),
+   bits 16-31 = the HS output base / 4 (patch-local, relative patch id 0).
+   HS (mode 6): tess_stride / tess_nloc stay the LS record (its input); the output record has nt_ostr bytes; an LDS write to
+   [base + cp * ostr, + ostr) of its own control point (cp == InvocationId, as the PS4 runs one HS thread per output control point)
+   -> gl_out[InvocationId]; reads of that area -> gl_out[cp] (defined after the program's S_BARRIER = OpControlBarrier).
+   DS (mode 7): tess_stride / tess_nloc are the HS record; an LDS read at base + cp * stride + k -> gl_in[cp].
+   Patch constants (tess_flags bit 1): Patch locations after the HS record. */
+static u32 nt_ostr(const G2SIn *in) { return ((in->tess_flags >> 8) & 0xFF) * 4; }
+static u32 nt_obase(const G2SIn *in) { return (in->tess_flags >> 16) * 4; }
 static void nt_setup(EM *e, const G2SIn *in) {
     SB *s = e->s; u32 U = s->t_u32, F = s->t_f32;
     u32 nl = in->tess_nloc ? in->tess_nloc : 8, ncp = nt_ncp(in);
@@ -3084,15 +3118,20 @@ static void nt_setup(EM *e, const G2SIn *in) {
         if (ocp != ncp) { nat_fail(s, "native tessellation: output CP != input CP (no pass-through)"); return; }
         s->nt_inv = em_vin(e, s->t_i32, 8, 0, 0);   /* InvocationId */
         u32 inv = bc(s, U, ld(s, s->t_i32, s->nt_inv));
-        s->nt_rec = em_vout(e, nt_arr(s, s->t_nt_loc, ocp), 0xFFFFFFFFu, 0);
+        const u32 ostr = nt_ostr(in), onl = ostr ? (ostr + 15) / 16 : nl;   /* n450: the HS's own control-point record (0: pass-through) */
+        if (ostr && onl > 32) { nat_fail(s, "native tessellation: HS control-point record over 32 locations"); return; }
+        s->nt_rec = em_vout(e, nt_arr(s, ostr ? nt_arr(s, s->t_v4u, onl) : s->t_nt_loc, ocp), 0xFFFFFFFFu, 0);
         s->nt_tlo = em_vout(e, nt_arr(s, F, 4), 11, 0); deco(s, s->nt_tlo, 15, 0, 0);   /* TessLevelOuter, Patch */
         s->nt_tli = em_vout(e, nt_arr(s, F, 2), 12, 0); deco(s, s->nt_tli, 15, 0, 0);   /* TessLevelInner, Patch */
         u32 pin = ty_ptr(s, SC_Input, s->t_v4u), pout = ty_ptr(s, SC_Output, s->t_v4u);
+        if (ostr) { u32 z4 = cst(s, 46, s->t_v4u, 0, 0);   /* n450: the HS writes its record itself; dwords it leaves out are 0 (deterministic) */
+            for (u32 l = 0; l < onl; l++) st(s, op1(s, &s->code, 65, pout, 3, (u32[]){s->nt_rec, inv, cu(s, l)}), z4); }
+        else
         for (u32 l = 0; l < nl; l++)   /* pass-through: gl_out[i] = gl_in[i] (the HS writes no control points; the DS reads the LS records) */
             st(s, op1(s, &s->code, 65, pout, 3, (u32[]){s->nt_rec, inv, cu(s, l)}), ld(s, s->t_v4u, op1(s, &s->code, 65, pin, 3, (u32[]){s->nt_rin, inv, cu(s, l)})));
         { u32 ta_ = nt_arr(s, U, 32); s->nt_pcv = gvar_init(s, ty_ptr(s, SC_Private, ta_), SC_Private, cst(s, 46, ta_, 0, 0)); }   /* w60_190c: OpConstantNull initialiser (was id 0); the HS's patch-constant LDS area (32 dwords) */
         if ((in->tess_flags & 2) && in->tess_pcbytes) {   /* audit w11 --ngf-c5-tess-pc: the patch constants the DS reads (Patch, locations nl..) */
-            s->nt_pco = em_vout(e, nt_arr(s, s->t_v4u, (in->tess_pcbytes + 15) / 16), 0xFFFFFFFFu, nl); deco(s, s->nt_pco, 15, 0, 0); }
+            s->nt_pco = em_vout(e, nt_arr(s, s->t_v4u, (in->tess_pcbytes + 15) / 16), 0xFFFFFFFFu, onl); deco(s, s->nt_pco, 15, 0, 0); }   /* (n450: after the HS record; onl == nl in the pass-through layout) */
         st(s, vreg_var(s, 0), pid); st(s, vreg_var(s, 1), E2(196, U, inv, cu(s, 8)));   /* v1 = relative patch id 0 | control point << 8 */
         st(s, sreg_var(s, (int)in->n_user), cu(s, 0));   /* the SGPR after the user data: this patch's factor-buffer offset = 0 */
         return;
@@ -3108,14 +3147,23 @@ static void nt_setup(EM *e, const G2SIn *in) {
 static u32 nt_lds_ld(EM *e, u32 A) {
     SB *s = e->s; u32 U = s->t_u32, B = s->t_bool, str = e->in->tess_stride, lim = nt_ncp(e->in) * str;
     if (e->in->tess_mode == 5) { nat_fail(s, "native tessellation: LDS read in the LS"); return cu(s, 0); }
-    u32 inr = E2(176, B, A, cu(s, lim));
-    u32 Ac = E3(169, U, inr, A, cu(s, 0));
+    const u32 ob7 = e->in->tess_mode == 7 ? nt_obase(e->in) : 0;   /* n450: the DS reads the HS's records at this base (0: the LS records at 0) */
+    u32 Ab = ob7 ? E2(130, U, A, cu(s, ob7)) : A;   /* (A < base wraps to a large value: not in range) */
+    u32 inr = E2(176, B, Ab, cu(s, lim));
+    u32 Ac = E3(169, U, inr, Ab, cu(s, 0));
     u32 cp = E2(134, U, Ac, cu(s, str)), k = E2(194, U, E2(137, U, Ac, cu(s, str)), cu(s, 2));
     u32 pv = op1(s, &s->code, 65, ty_ptr(s, SC_Input, s->t_v4u), 3, (u32[]){s->nt_rin, cp, E2(194, U, k, cu(s, 2))});
     u32 v = E2(77, U, ld(s, s->t_v4u, pv), E2(199, U, k, cu(s, 3)));
     if (e->in->tess_mode == 6) {
         u32 pp = op1(s, &s->code, 65, s->t_pp_u32, 2, (u32[]){s->nt_pcv, E2(199, U, E2(194, U, A, cu(s, 2)), cu(s, 31))});
-        return E3(169, U, inr, v, ld(s, U, pp));
+        u32 r6 = E3(169, U, inr, v, ld(s, U, pp));
+        const u32 ostr = nt_ostr(e->in);
+        if (ostr) {   /* n450: a read of the HS's own control-point output area -> gl_out[cp] */
+            u32 Ao = E2(130, U, A, cu(s, nt_obase(e->in))), ino = E2(176, B, Ao, cu(s, nt_ncp(e->in) * ostr)), Aoc = E3(169, U, ino, Ao, cu(s, 0));
+            u32 cpo = E2(134, U, Aoc, cu(s, ostr)), ko = E2(194, U, E2(137, U, Aoc, cu(s, ostr)), cu(s, 2));
+            u32 po = op1(s, &s->code, 65, ty_ptr(s, SC_Output, s->t_v4u), 3, (u32[]){s->nt_rec, cpo, E2(194, U, ko, cu(s, 2))});
+            r6 = E3(169, U, ino, E2(77, U, ld(s, s->t_v4u, po), E2(199, U, ko, cu(s, 3))), r6); }
+        return r6;
     }
     if (e->in->tess_mode == 7 && s->nt_pco) {   /* audit w11 --ngf-c5-tess-pc: a read of the patch-constant area -> the HS's patch output (was 0) */
         u32 pb = e->in->tess_pcbase, pn = e->in->tess_pcbytes & ~3u;
@@ -3139,7 +3187,10 @@ static void nt_lds_st(EM *e, u32 A, u32 val, u32 ex) {
     }
     if (m == 6) {   /* above the control-point records: the patch-constant area (private); writes into the records are not representable -> dropped */
         u32 lim = nt_ncp(e->in) * e->in->tess_stride;
-        u32 ok = E3(169, U, E2(176, B, A, cu(s, lim)), cu(s, 0), ex);
+        const u32 ostr = nt_ostr(e->in);   /* n450: != 0 -> the HS writes its own control points at nt_obase */
+        u32 Ao = 0, ino = 0;
+        if (ostr) { Ao = E2(130, U, A, cu(s, nt_obase(e->in))); ino = E2(176, B, Ao, cu(s, nt_ncp(e->in) * ostr)); }
+        u32 ok = E3(169, U, ostr ? E2(166, B, E2(176, B, A, cu(s, lim)), ino) : E2(176, B, A, cu(s, lim)), cu(s, 0), ex);   /* (166 LogicalOr: the control-point area is not the patch-constant area) */
         u32 lm = gate_begin(s, ok);
         st(s, op1(s, &s->code, 65, s->t_pp_u32, 2, (u32[]){s->nt_pcv, E2(199, U, E2(194, U, A, cu(s, 2)), cu(s, 31))}), val);
         gate_end(s, lm);
@@ -3150,6 +3201,15 @@ static void nt_lds_st(EM *e, u32 A, u32 val, u32 ex) {
             u32 lp = gate_begin(s, E3(169, U, inp, ex, cu(s, 0)));
             st(s, op1(s, &s->code, 65, ty_ptr(s, SC_Output, U), 3, (u32[]){s->nt_pco, E2(194, U, q, cu(s, 2)), E2(199, U, q, cu(s, 3))}), val);
             gate_end(s, lp); }
+        if (ostr) {   /* n450: the HS's own control point (cp == InvocationId) -> gl_out[InvocationId]; another control point's record cannot be written by a Vulkan TCS invocation (the PS4 HS thread writes only its own) */
+            u32 inv = bc(s, U, ld(s, s->t_i32, s->nt_inv));
+            u32 Aoc = E3(169, U, ino, Ao, cu(s, 0));
+            u32 own = E2(167, B, ino, E2(170, B, E2(134, U, Aoc, cu(s, ostr)), inv));
+            u32 k = E2(194, U, E2(137, U, Aoc, cu(s, ostr)), cu(s, 2));
+            u32 lo = gate_begin(s, E3(169, U, own, ex, cu(s, 0)));
+            st(s, op1(s, &s->code, 65, ty_ptr(s, SC_Output, U), 4, (u32[]){s->nt_rec, inv, E2(194, U, k, cu(s, 2)), E2(199, U, k, cu(s, 3))}), val);
+            gate_end(s, lo); }
+        else
         if (e->in->tess_flags & 2) {   /* audit w11 --ngf-c5-tess-pc: a write into this invocation's own control-point record -> gl_out[InvocationId] (was dropped);
                                           another control point's record cannot be written by a Vulkan TCS invocation: still dropped */
             u32 str = e->in->tess_stride, inv = bc(s, U, ld(s, s->t_i32, s->nt_inv));
@@ -3183,6 +3243,7 @@ static int em_ds_nt(EM *e, const GInst *I) {
     nat_fail(s, "native tessellation: LDS instruction not mapped"); return 1;
 }
 /* HS: a BUFFER_STORE_DWORD[xN] to the factor V# -> the tessellation levels (triangles: dwords 0..2 outer, 3 inner), clamped to the HS's levels */
+/* REGRESSION GUARD D16: missing / black ground. Cause: tessellation layout refused (33,900 draws). Fixed: n450. Check stranger_cut,ch1_cut before changing this (guards.py). */
 static int nt_tf_store(EM *e, const GInst *I) {
     SB *s = e->s; const char *n = I->name; u32 d = I->w0, w = I->w1; u32 U = s->t_u32, F = s->t_f32, B = s->t_bool;
     int offen = (d >> 12) & 1, idxen = (d >> 13) & 1; u32 ioff = d & 0xFFF;
@@ -3481,6 +3542,11 @@ static int em_exp(EM *e, const GInst *I) {
             return 1;
         }
         em_kill_if_inactive(e);
+        if (tgt < 8 && e->in->ps_cb_slots) {   /* n635: export k -> the k-th colour slot of CB_SHADER_MASK */
+            u32 sl = 0, k = 0; while (sl < 8 && !(((e->in->ps_cb_slots >> sl) & 1) && k++ == (u32)tgt)) sl++;
+            if (sl > 7) return 1;
+            tgt = (int)sl;
+        }
         if (tgt < 8 && e->in->ps_mrt_int[tgt]) {   /* w60_204 (--ngf-mrt-int): integer attachment -> integer output of the export's raw bits */
             int sg = e->in->ps_mrt_int[tgt] == 2; u32 I = s->t_i32, tv = sg ? ty(s, 23, 2, (u32[]){I, 4}) : s->t_v4u, ci[4];
             if (compr) {   /* two 16-bit integers per dword (v_cvt_pk_u16 / i16): low half first; sign-extended for a signed target */
@@ -4019,6 +4085,7 @@ static int g2s_translate_full_u(const G2SIn *in, G2SOut *out) {
         if (!in->sdata_binding || in->native) for (int i = 0; i < nins; i++) if (ins[i].enc == E_SOP1 && g2s_streq(ins[i].name, "S_GETPC_B64")) { HM(in->code_addr); HM(0x5047455450ull); break; }
         if (!g2s_opt_smrd_lit_bytes) for (int i = 0; i < nins; i++) if (ins[i].enc == E_SMRD && ins[i].has_lit && ins[i].fold < 0) { HM(0x534D52444C4954ull); break; }   /* w4_hill: a literal offset left in the SPIR-V - not the module made with byte offsets (folded loads: same module, other per-draw data) */
         { u64 mi_ = 0; for (int i = 0; i < 8; i++) mi_ |= (u64)in->ps_mrt_int[i] << (8 * i); if (mi_) { HM(0x4D5254494E54ull); HM(mi_); } }   /* w60_204: integer MRT outputs (only when set) */
+        if (in->ps_cb_slots) { HM(0x4342534Cull); HM(in->ps_cb_slots); }   /* n635 */
         HM(in->ps_helpers_on); HM(0x5345363532ull); HM(in->mem_slow_count);   /* E6 pixel-shader helper semantics of STATUS 52 */
         if (in->native) { HM(0x6E6174697665ull); HM(in->nat_no_contract); HM(in->nat_quad_branch); HM(in->nat_live_exec); for (int i = 0; i < in->native->nuse; i++) { HM(in->native->use[i].pc); HM(in->native->use[i].use); HM(in->native->use[i].binding); }
             for (int i = 0; i < in->native->nshape; i++) { HM(in->native->shape[i].binding); for (int k = 0; k < 8; k++) HM(in->native->shape[i].w[k]); } }
@@ -4137,6 +4204,7 @@ static int g2s_translate_full_u(const G2SIn *in, G2SOut *out) {
     s->nat = in->native;
     s->count_slow = in->mem_slow_count && !in->native;
     s->helper_fc = !in->native && (in->gs_mode == 1 || in->gs_mode == 2) ? (u32)g2s_gs_fc : 0; s->gs_hl = s->gs_hh = 0; s->gsn_on = 0;   /* t154 experiments; t158 */
+    s->gsn_so = in->stage == G2S_VS && in->gsn_mode == 2 && (in->gsn_flags & 2) && in->native;   /* n453 */
 #ifdef UD_NO_E6
     emit_native_mem_helpers(s);   /* (w50 N1: native only; non-native requests are refused at the entry) */
 #else

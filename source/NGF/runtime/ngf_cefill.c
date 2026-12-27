@@ -40,7 +40,7 @@ typedef struct { volatile u32 ser; u32 nref, amb, pad; u64 a, n; CfRf r[CF_R]; }
 typedef struct { void *volatile cw; u32 nj; u32 j[NSH_MAXB * 2], ix[NSH_MAXB * 2]; } CfPend;
 enum { CFC_REFB, CFC_FILL, CFC_PAY, CFC_EARLY, CFC_UNRES0, CFC_GONE, CFC_AMB, CFC_GAME, CFC_CHG, CFC_NORING, CFC_SPAN, CFC_NOTE_CYC, CFC_SUB_CYC, CFC_NOTES, CFC_UNAL, CFC_STALE, CFC_N };
 static const char *const k_cf_nm[CFC_N] = {"bindings with dump refs", "bindings filled", "dwords from the payload", "dwords from earlier writes", "dwords unresolved (no write found)", "dwords unresolved (dump record / segments gone)", "dwords unresolved (ambiguous line / > 8 dumps)", "dwords no dump (game memory kept)", "dwords changed vs game memory", "no ring space (binding kept)", "served by a span (not filled)", "note us", "submit us", "notes", "unaligned (not noted)", "stale refs (address changed)"};
-static u32 g_cf_by = 3000, g_cf_said, g_cf_ok, g_cf_rows, g_cf_logn;
+static u32 g_cf_by = 3000, g_cf_by_set, g_cf_rep, g_cf_said, g_cf_ok, g_cf_rows, g_cf_logn;
 static volatile int g_cf_lk; static CfRef *g_cf_ref; static volatile u32 g_cf_rh; static CfPend g_cf_p[CF_PN]; static u32 *g_cf_bref;
 
 static volatile u64 g_cf_f[CFC_N], g_cf_t[CFC_N]; static void *g_cf_fh;
@@ -66,7 +66,7 @@ static void cf_parse_dump(const char *q) {   /* e3_loader.c: N | A,B,... | A:B:S
 }
 static int cfd_listed(u64 sf) { for (u32 j = 0; j < g_cfd_n; j++) if ((u64)g_cfd_fl[j] == sf || (u64)g_cfd_fl[j] == sf + 1) return 1; return 0; }   /* submit flip F - 1 or F */
 static void cf_am_set(u8 *m, u32 w0, u32 n, u32 c) { for (u32 d = w0; d < w0 + n && d < CFD_AMB * 4; d++) m[d >> 2] = (u8)((m[d >> 2] & ~(3u << ((d & 3) * 2))) | (c << ((d & 3) * 2))); }
-static void cf_parse_by(const char *q) { u64 v = 0; while (*q >= '0' && *q <= '9') v = v * 10 + (u64)(*q++ - '0'); if (v) g_cf_by = (u32)v; }
+static void cf_parse_by(const char *q) { u64 v = 0; while (*q >= '0' && *q <= '9') v = v * 10 + (u64)(*q++ - '0'); if (v) { g_cf_by = (u32)v; g_cf_by_set = 1; } }   /* n287: an explicit --ngf-cefill-by arms the engagement STOP (dev runs only) */
 /* (w50 N1, 12 Dec 2026, user approval 18:08: the EARLIER-WRITE fallback - a dump dword with no write since its ccb's init taken from another
    ccb's earlier writeConstRam call, i.e. the PS4's single shared constant RAM - is REMOVED (history ring, generation table, cf_early).
    Such dwords are now counted 'unresolved' and keep game memory. It was used 0 times in the 12 Dec audit run.) */
@@ -196,7 +196,7 @@ static void w46_cf_frame(u32 n) {
     if (!g_cf_said) { g_cf_said = 1;
         say("  w46 CEFILL (--ngf-cefill, dev, w46_m9_9): ACTIVE - pointer-table buffer bindings over dumpConstRam destinations get NGF's own ring copy filled at the game's submit from its writeConstRam payload (earlier writes: other ccbs not re-initialised); game memory never written; engage check by NGF frame ");
         say_dec((i64)g_cf_by); say("\n");
-        if (!g_ngf_desc) { say("*** w46 CEFILL: --ngf-cefill needs --ngf-desc (the R2 write / dump records) - stopping\n"); plat_log_flush(0, 2000, 1); plat_exit(CF_EXIT); return; }
+        if (!g_ngf_desc) { say("*** w46 CEFILL: --ngf-cefill needs --ngf-desc (the R2 write / dump records) - CEFILL switched off, the run goes on (n287: never a stop)\n"); g_ngf_cefill = 0; return; }
         char p[300]; Sb sb = {p, 0, sizeof p}; sb_s(&sb, g_cap_dir); sb_s(&sb, "/ngf_cefill.tsv"); p[sb.n] = 0; g_cf_fh = plat_open_write(p);
         if (g_cfd_n) { say("  w46 CEFILL-DUMP (--ngf-cefill-dump, dev, w46_m9_10, measurement only): ACTIVE - "); say_dec((i64)g_cfd_n); say(" NGF frame(s) from "); say_dec((i64)g_cfd_fl[0]);
             say(": every pointer-table binding with dump refs submitted at flip F - 1 / F -> captures/ngf_cefill_s<subfl>.tsv (per-dword source class + NGF's dword)\n"); }
@@ -213,7 +213,13 @@ static void w46_cf_frame(u32 n) {
     if (g_cfd_n && !g_cfd_said) { u32 mx = 0; for (u32 j = 0; j < g_cfd_n; j++) if (g_cfd_fl[j] > mx) mx = g_cfd_fl[j];
         if (g_c5_fl > (u64)mx + 1) { g_cfd_said = 1; say("  w46 CEFILL-DUMP: done, rows "); say_dec((i64)g_cfd_rows); say("\n");
             if (!g_cfd_rows) say("*** w46 CEFILL-DUMP: --ngf-cefill-dump given but NO row was written (no pointer-table binding with dump refs in the listed frames) - dump never engaged\n"); } }
-    if (!g_cf_t[CFC_FILL] && g_c5_fl >= g_cf_by) {
-        say("*** w46 CEFILL: --ngf-cefill given but no binding was filled by NGF frame "); say_dec((i64)g_c5_fl); say(" (bindings with dump refs "); say_dec((i64)g_cf_t[CFC_REFB]);
-        say(", notes "); say_dec((i64)g_cf_t[CFC_NOTES]); say(") - the option never engaged, stopping\n"); plat_log_flush(0, 2000, 1); plat_exit(CF_EXIT); }
+    if (!g_cf_t[CFC_FILL] && g_c5_fl >= g_cf_by && !g_cf_rep) {   /* n287 (issue #30): a DEVELOPER engagement check. It stopped player starts after 3000 frames whenever
+                                                                    nothing had used the fill yet (e.g. 50 s in the menus at 60 FPS). Now a one-time report; it stops the run
+                                                                    only when a developer armed it explicitly with --ngf-cefill-by N. CEFILL itself is unchanged (it fills
+                                                                    whenever the game's draws use it). */
+        g_cf_rep = 1;
+        say(g_cf_by_set ? "*** w46 CEFILL: --ngf-cefill given but no binding was filled by NGF frame " : "  w46 CEFILL (report only): no binding filled yet by NGF frame "); say_dec((i64)g_c5_fl); say(" (bindings with dump refs "); say_dec((i64)g_cf_t[CFC_REFB]);
+        say(", notes "); say_dec((i64)g_cf_t[CFC_NOTES]);
+        if (g_cf_by_set) { say(") - the option never engaged, stopping (armed by --ngf-cefill-by)\n"); plat_log_flush(0, 2000, 1); plat_exit(CF_EXIT); }
+        say(") - normal while the game has not drawn its first 3D scene yet (e.g. the first-launch brightness screen or a menu left idle); the game goes on\n"); }
 }

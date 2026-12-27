@@ -90,6 +90,15 @@ static void tile_info(TileInfo *t, u32 tm, u32 bpp, u32 pitch, u32 height) {
     }
 }
 #define BIT(v, b) (((v) >> (b)) & 1)
+/* n286 (port of the E6 fix t143, e6_tile.c): a surface whose pitch the GAME gave (T# / colour-target register, level 0) uses that pitch
+   when linear-aligned. tile_info rounds a linear-aligned pitch up to 64 elements (the rule for a pitch DERIVED from a width, as for the
+   smaller mip levels); for a given pitch that shears every linear surface whose pitch is not a multiple of 64 - the button-prompt
+   backgrounds (200x200, pitch 208) came out as stripes with garbage below. udr_tile_given_pitch = 0 (--ngf-tile-roundpitch, A/B): as before. */
+int udr_tile_given_pitch = 1; unsigned long long udr_tile_given_n;
+static void tile_info_given(TileInfo *t, u32 tm, u32 bpp, u32 pitch, u32 height) {
+    tile_info(t, tm, bpp, pitch, height);
+    if (udr_tile_given_pitch && t->am == AM_LINEAR_ALIGNED && pitch && t->pitch != pitch) { t->pitch = pitch; udr_tile_given_n++; }
+}
 static u32 pixel_in_micro(const TileInfo *t, u32 x, u32 y, u32 z) {
     u32 x0 = BIT(x, 0), x1 = BIT(x, 1), x2 = BIT(x, 2), y0 = BIT(y, 0), y1 = BIT(y, 1), y2 = BIT(y, 2), z0 = BIT(z, 0), z1 = BIT(z, 1), z2 = BIT(z, 2);
     u32 p[9] = {0};
@@ -236,7 +245,7 @@ static int detile_t(const u8 *src, u64 srclen, u8 *dst, u32 w, u32 h, u32 depth,
 }
 /* detile: src (tiled, srclen bytes) -> dst (linear, w x h x depth elements) */
 static int detile(const u8 *src, u64 srclen, u8 *dst, u32 w, u32 h, u32 depth, u32 bpp, u32 tm, u32 pitch) {
-    TileInfo t; tile_info(&t, tm, bpp, pitch, h);
+    TileInfo t; tile_info_given(&t, tm, bpp, pitch, h);
     return detile_t(src, srclen, dst, w, h, depth, &t);
 }
 
@@ -260,8 +269,12 @@ static u64 mip_chain(u32 tm, u32 bpp, int bc, u32 w, u32 h, u32 pitch0, u32 slic
         u32 pw = pow2pad ? next_pow2(lw) : lw, ph = pow2pad ? next_pow2(lh) : lh;
         u32 ew = bc ? (lw + 3) / 4 : lw, eh = bc ? (lh + 3) / 4 : lh, pew = bc ? (pw + 3) / 4 : pw, peh = bc ? (ph + 3) / 4 : ph;
         u32 ls = is3d ? ((slices >> i) ? (slices >> i) : 1) : slices;
+        /* n341 (candidate, 23 Dec; evidence n338 / n340): with the pow2pad flag the slice count of a cube map or an array is padded to a
+           power of two as well (6 faces occupy 8 slices) in every level's footprint. Without this, every level above 0 of a cube map
+           is read from inside level 0's padding. Only the footprint changes; the slices that are read stay 'ls'. */
+        u32 lsz = (!is3d && pow2pad && slices > 1) ? next_pow2(slices) : ls;
         u32 ltm = tm, p = i == 0 ? pitch0 : pew;
-        TileInfo t; tile_info(&t, ltm, bpp, p, peh);
+        TileInfo t; if (i == 0) tile_info_given(&t, ltm, bpp, p, peh); else tile_info(&t, ltm, bpp, p, peh);
         if (i > 0 && am_is_macro(t.am) && !am_is_prt(t.am)) {
             u32 mtp = 8 * t.bank_w * t.npipes * t.aspect, mth = 8 * t.bank_h * t.nbanks / t.aspect;
             if (pew < mtp || peh < mth) { ltm = tm_degrade_1d(tm); tile_info(&t, ltm, bpp, p, peh); }
@@ -269,7 +282,7 @@ static u64 mip_chain(u32 tm, u32 bpp, int bc, u32 w, u32 h, u32 pitch0, u32 slic
         u64 al = tile_base_align(&t);
         off = (off + al - 1) / al * al;
         L[i].off = off; L[i].tm = ltm; L[i].ew = ew; L[i].eh = eh; L[i].slices = ls; L[i].t = t;
-        L[i].size = tile_size(&t, ls);
+        L[i].size = tile_size(&t, lsz);
         off += L[i].size;
     }
     return off;
@@ -294,13 +307,13 @@ int udr_detile_level(const void *src, udr_u64 srclen, void *dst, const UdrMipLev
     return detile_t((const u8 *)src, srclen, (u8 *)dst, l->ew, l->eh, l->slices, &t);
 }
 udr_u64 udr_tiled_size(udr_u32 tile_mode, udr_u32 bpp, udr_u32 pitch, udr_u32 height, udr_u32 depth) {
-    TileInfo t; tile_info(&t, tile_mode, bpp, pitch, height); return tile_size(&t, depth);
+    TileInfo t; tile_info_given(&t, tile_mode, bpp, pitch, height); return tile_size(&t, depth);
 }
 /* w46_m9_6 (--ngf-rt-readback, dev): the inverse of udr_detile - linear src (w x h x depth elements, rows tightly packed) -> the
    tiled surface dst (dstlen bytes), same addressing (tile_addr, the reference path). Elements whose address falls outside dstlen
    are not written. Returns the number of elements written. Used for small surfaces only (per-element loop). */
 udr_u64 udr_retile(const void *src, void *dst, udr_u64 dstlen, udr_u32 w, udr_u32 h, udr_u32 depth, udr_u32 bpp, udr_u32 tile_mode, udr_u32 pitch) {
-    TileInfo t; tile_info(&t, tile_mode, bpp, pitch, h);
+    TileInfo t; tile_info_given(&t, tile_mode, bpp, pitch, h);
     u32 bpe = bpp / 8; u64 n = 0; const u8 *s = (const u8 *)src; u8 *d = (u8 *)dst;
     if (!bpe) return 0;
     for (u32 z = 0; z < depth; z++) for (u32 y = 0; y < h; y++) for (u32 x = 0; x < w; x++) {
