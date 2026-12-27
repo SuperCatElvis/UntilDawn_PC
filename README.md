@@ -1,11 +1,10 @@
-
 # Until Dawn (2015) — Native PC Recompilation
 
 **Play the original Until Dawn (2015) on Windows, with native CPU execution.**
 
-This project brings the original PlayStation 4 version of Until Dawn to PC using the game's original x86-64 code, a custom Windows runtime and a Vulkan renderer. The current v0.5.0 release uses the temporary E6 graphics backend; the permanent independent native renderer (NGF) is in development for v0.6.0.
+This project brings the original PlayStation 4 version of Until Dawn to PC using the game's original x86-64 code, a custom Windows runtime and a Vulkan renderer. The stable v0.5.1 release uses the E6 graphics backend. **v0.6.0 Pre-Release 2** uses the independent native renderer (NGF).
 
-The game is playable from start to finish, although development is still ongoing. A complete playthrough was achieved with an earlier build, but the latest release has not yet been fully playtested.
+An earlier build was played from start to finish. A full playthrough of Pre-Release 2 remains unverified.
 
 > [!WARNING]
 > **This is still a work-in-progress.** Expect occasional crashes, graphical issues, frame-rate drops and shader compilation stutters. Some demanding scenes still run below 30 FPS. Improvements to stability, performance and compatibility are ongoing.
@@ -21,11 +20,22 @@ This is an unofficial fan project and is not affiliated with Sony Interactive En
 
 ## Download
 
-**[Download the latest pre-release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix)** | **[Download the latest stable release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/latest)**
+| Version | Released | Renderer |
+|---|---|---|
+| **[v0.6.0 Pre-Release 2](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr2)** · [Download ZIP](https://github.com/SuperCatElvis/UntilDawn_PC/releases/download/v0.6.0-pr2/UntilDawn_PR2_v0.6.0.zip) | 27 December 2026 | Native NGF (experimental) |
+| **[v0.5.1](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.1)** | 26 December 2026 | E6 (latest stable) |
 
-**Current pre-release: [v0.6.0 Pre-Release 1.1 (Hotfix)](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr1-hotfix)** — Release date: 22 December 2026 (experimental, native renderer)
+**Pre-Release 2 is a manual download.** If you're upgrading from PR1 or PR1.1, copy the full update including `shader_seed`. See the [installation guide](docs/INSTALLATION.md#v060-pre-release-2).
 
-**Current stable release: [v0.5.1](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.1)** — Release date: 26 December 2026 (temporary E6 renderer)
+### What's new in v0.6.0 Pre-Release 2
+
+- Restored missing terrain, cave walls and footprints in snow.
+- Fixed the brief flash of light on the lodge wall, disappearing menu entries, corrupted button prompts and flickering tutorial text.
+- Replaced the graphics memory mirror with an independent memory system that grows as needed.
+- Added a shader preparation screen in the game window. The game remembers additional effects encountered during play and prepares them on later launches.
+- Added an optional experimental launcher for choosing the game folder, display mode, rendering resolution and frame rate limit.
+
+[Full PR2 release notes](docs/releases/v0.6.0-pre.2.md) · [Known issues](docs/KNOWN_ISSUES.md#v060-pre-release-2)
 
 ### What's new in v0.5.1
 
@@ -35,32 +45,20 @@ This is an unofficial fan project and is not affiliated with Sony Interactive En
 - Updated installation and compatibility documentation.
 - Introduced automated Windows builds through GitHub Actions.
 
-Development continues on v0.6.0 and the fully native NGF renderer.
-
 ### v0.6.0 — Development Progress
 
-v0.6.0 completes the permanent native renderer and its supporting architecture, which have been in development since the start of the project, with E6 serving as a temporary solution to allow gameplay in the meantime. Pre-Release 1 is the first public build of it.
+**Updated 27 December 2026.** These estimates track implementation and release preparation. They do not measure how much of the game has been tested.
 
-![Estimated v0.6.0 development progress: overall 98%, renderer 99%, architecture 99%, release preparation 93%](docs/progress/overview.svg)
+![Estimated v0.6.0 development progress — overall 99%, renderer 99%, architecture 99%, release preparation 96%](docs/progress/overview.svg)
 
 <details>
-<summary>Show progress since 22 December</summary>
+<summary>Show progress since 25 December</summary>
 
-![Progress since the last update: overall unchanged, renderer unchanged, architecture unchanged, release preparation +2 percentage points](docs/progress/overview-changes.svg)
-
-Lighter segments show increases since the previous published estimate. The `+` labels are percentage-point gains.
+![Overall progress increased by 1 percentage point and release preparation by 3. Renderer and architecture remain at 99%.](docs/progress/overview-changes.svg)
 
 </details>
 
-**Latest progress:**
-- **Pre-Release 1.1 published:** fixes two developer checks that could close the game, including the first-launch brightness-screen crash (issue #30). Existing saves, settings and shader cache are preserved.
-- **Terrain and streaming** — Test builds restored missing ground in Chapter 1 and at the Sanatorium. Three Chapter 1 walks completed without the black frames caused by stretched foliage.
-- **Hair and lighting** — Sam’s hair stayed lit in three prologue tests. Displaced strands, character outlines and intermittent shadows remain under investigation.
-- **Pre-Release 2** — Work continues on graphics, stability and replacing the renderer’s read mirror (RMIR). The new memory system still needs GPU verification and testing across chapters.
-
-[View detailed development progress](PROGRESS.md)
-
-*Last updated: 25 December 2026. Estimates include experimental work and do not measure release readiness.*
+[Detailed milestones and development history](PROGRESS.md) · [Pre-Release 3 priorities](PROGRESS.md#current-focus)
 
 ### Previously in v0.5.0
 
@@ -187,7 +185,7 @@ See the [Regional Compatibility Guide](docs/COMPATIBILITY.md) and [Language Pack
 
 The project has been tested on several different PCs. Results include both gameplay testing and hardware compatibility checks.
 
-A successful compatibility test does not guarantee that the game will run without issues. Most results are from earlier versions, and not all systems have been tested with v0.5.0.
+A successful compatibility test does not guarantee that the game will run without issues. The hardware reports below cover earlier builds. PR2 has only been tested on one NVIDIA PC.
 
 | CPU | GPU | Driver | OS | RAM | Results |
 |---|---|---|---|---|---|
@@ -216,7 +214,7 @@ If you have different hardware, please consider submitting a [compatibility repo
 
 ### 1. Download the program
 
-Download `UntilDawn_PC_v0.5.0.zip` from the [Releases page](https://github.com/SuperCatElvis/UntilDawn_PC/releases).
+Choose [Pre-Release 2](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr2) to test NGF or [v0.5.1](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.5.1) for the stable version.
 
 Extract the ZIP into a folder of your choice, such as:
 
@@ -254,41 +252,23 @@ If you own the **The Road Not Taken** DLC, you can also include its `UDAWNDLC000
 
 ### 3. Start the game
 
-Double-click `UntilDawn.exe`.
+Double-click `UntilDawn.exe`. In PR2 you can also open `UntilDawnLauncher.exe`, select the folder containing `eboot.bin`, save your settings and press **Play**.
 
-The program will check your game files and hardware before starting.
-
-On the first launch, the game will prepare its shaders. This takes about **2-3 minutes on a modern 8-core (or larger) CPU**, but may take longer on slower processors or while other programs are busy.
-
-Later launches are much quicker because compiled shaders are cached.
-
-You can skip preparation with Esc or Circle, although this may cause shader compilation stutters during gameplay.
-
-For more details, see the [Installation Guide](docs/INSTALLATION.md).
+PR2 prepares shaders in the game window. You can minimise it while it works. Closing the window quits the game. First visits to some scenes may still pause for several seconds while additional effects compile.
 
 ### Updating from an earlier version
 
-**From v0.5.0 on, updates are automatic:** the built-in updater checks for a new release when you start the game, asks before installing, and keeps your game files, saves, settings and language packs untouched. Set `update_check = 0` in `Config\settings.ini` to turn it off.
+**PR1 or PR1.1 to PR2** — Close the game and launcher. Back up `Config\settings.ini` and `savedata\`. Extract the ZIP and copy everything inside `UntilDawn_0.6.0\` into the existing program folder, including `shader_seed\`. Replace matching program files and keep your existing game files, saves and settings.
 
-If you're updating from v0.4.1 or an earlier release, replace the program files with the new versions once by hand.
+**Stable releases** — The built-in updater checks for stable updates and asks before installing. It won't offer PR2. To try PR2 alongside v0.5.1, extract it to a separate folder and point the launcher at your existing game files.
 
-Make sure to update:
-
-- `UntilDawn.exe`
-- `UDLanguageImporter.exe` and `ud_langscan.exe` (new)
-- `pipelines.udm` (unchanged since v0.3.1)
-- `compat\ud_compat.exe`
-- The included documentation
-
-**Do not overwrite your existing `Game\`, `savedata\` or `Config\settings.ini`.**
-
-Your game files, saves and settings will carry over. New settings are added to your `settings.ini` with their defaults on the first start, and its language notes are updated; your own values are kept. As after every update, the first start prepares the shaders once more.
+[Full installation and configuration guide](docs/INSTALLATION.md)
 
 ---
 
 ## Settings
 
-Most settings can be changed in `Config\settings.ini`.
+Most settings can be changed in `Config\settings.ini`. The table below covers v0.5.x. For PR2, use the optional launcher for basic settings or refer to the configuration file included with your installation.
 
 Some useful options include:
 
@@ -345,7 +325,17 @@ See the [Full Controls Guide](docs/CONTROLS.md) for more information.
 
 ## Known Issues
 
-The project is still in development, and some issues remain.
+### v0.6.0 Pre-Release 2
+
+- First visits to some scenes may freeze for several seconds. Demanding scenes can run below 30 FPS.
+- Hair and eyelashes can briefly detach during movement or appear before a camera cut. Beth’s beanie may show speckles.
+- Skipping the opening shot can interrupt music and ambience.
+- Settings can occasionally reset on startup. Keep a backup of `Config\settings.ini`.
+- Testing so far covers one NVIDIA PC. AMD, Intel and physical low-VRAM cards still need testing.
+
+[All PR2 known issues](docs/KNOWN_ISSUES.md#v060-pre-release-2)
+
+### v0.5.x
 
 - Intermittent memory corruption can still cause crashes.
 - Some PCs with 16 GB of RAM can crash when loading demanding scenes (for example the Chapter 6 chair scene or a menu showing it). v0.5.0 uses less memory on such PCs automatically, but this is not yet confirmed to fix it.
@@ -398,12 +388,14 @@ If you encounter a crash, graphical issue or other problem, please report it thr
 
 Try to include:
 
-- What happened and where it happened.
+- Your game version, what happened and where it happened.
 - Whether the issue happens again.
 - A screenshot or video, if possible.
 - Your CPU and graphics card.
 - `Logs\UntilDawn.log`.
-- `compat\compat_report.zip`, if available.
+- For v0.5.x, `compat\compat_report.zip` if available.
+
+**For PR2, share only `Logs\UntilDawn.log` from the diagnostic files.** Never upload the captures folder or shader caches. They can contain translated game shaders.
 
 Please check logs for personal information, such as your Windows username or folder paths, before uploading them.
 
@@ -415,7 +407,7 @@ Please check logs for personal information, such as your Windows username or fol
 
 The original PS4 uses an x86-64 processor, which is also used by modern Windows PCs.
 
-This allows the game's original CPU code to run directly on Windows without CPU emulation. The current release uses E6 for graphics; v0.6.0 is replacing it with an independent native renderer, with complete removal of emulation and legacy dependencies as the goal.
+This allows the game's original CPU code to run directly on Windows without CPU emulation. v0.5.1 uses E6 for graphics. PR2 runs NGF with its own graphics memory system by default.
 
 The project provides:
 
@@ -463,11 +455,7 @@ Development is ongoing, with the main priorities being:
 - **Performance:** Improve frame rates and reduce stuttering.
 - **Compatibility:** Expand support for different graphics cards and hardware.
 
-Planned for **v0.5.1**:
-
-- **Exit to Desktop** in the main menu.
-- **Xbox and keyboard button prompts**, switching automatically with the device you use.
-- Further performance improvements.
+For **v0.6.0 Pre-Release 3**, the priorities are a consistent 30 FPS, fewer first-playthrough stalls, more efficient graphics memory use, further launcher improvements and fixes for the remaining hair and UI glitches.
 
 Other features I'd like to explore in the future include:
 
@@ -476,7 +464,6 @@ Other features I'd like to explore in the future include:
 - A proper in-game settings menu.
 - More language options and accessibility improvements.
 - Additional features such as freecam and first-person mode.
-- A fully native renderer for better performance and stability.
 - Better modding support and documentation.
 
 These are future goals and are not guaranteed features or confirmed release plans.

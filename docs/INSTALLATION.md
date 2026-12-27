@@ -2,10 +2,32 @@
 
 [← Back to README](../README.md)
 
-This guide covers v0.5.1 (a work-in-progress test release). You need two things: **the release download** from this project, and **your own
-copy of the original PS4 game**. The download does not contain the game.
+Choose [v0.6.0 Pre-Release 2](#v060-pre-release-2) for the experimental native renderer or [v0.5.1](#v051-stable) for the stable release. Both require your own legally obtained PS4 game files.
+
+## v0.6.0 Pre-Release 2
+
+PR2 requires a **manual download**. The automatic updater will not offer it.
+
+### Fresh installation
+
+1. Download [UntilDawn_PR2_v0.6.0.zip](https://github.com/SuperCatElvis/UntilDawn_PC/releases/download/v0.6.0-pr2/UntilDawn_PR2_v0.6.0.zip) from the [PR2 release](https://github.com/SuperCatElvis/UntilDawn_PC/releases/tag/v0.6.0-pr2). Extract it into a writable folder outside `Program Files`.
+2. Use your own extracted copy of CUSA02636 or CUSA00194 with update 1.03 applied. In `UntilDawnLauncher.exe`, select the folder containing `eboot.bin`. You can also place your files in `Game\` beside `UntilDawn.exe`.
+3. Choose your display mode, rendering resolution and frame rate limit in the optional launcher, then save and press **Play**. Automatic resolution uses the display size. You can also start `UntilDawn.exe` directly.
+4. Allow shader preparation to finish. You can minimise the window or switch to another application. Closing the window quits. Later launches reuse local records, although new scenes can still pause briefly while effects compile.
+
+### Upgrading from PR1 or PR1.1
+
+Close both programs and back up `Config\settings.ini` and `savedata\`. Extract the ZIP separately. Copy the **contents** of `UntilDawn_0.6.0\` into your existing program folder and replace matching files. Check that `shader_seed\` is beside `UntilDawn.exe`. Keep your existing `Game\`, saves and settings.
+
+If you use v0.5.x, install PR2 separately so you can keep playing the stable version. Both installations can point to the same game files.
+
+[PR2 release notes and checksum](releases/v0.6.0-pre.2.md) · [PR2 known issues](KNOWN_ISSUES.md#v060-pre-release-2)
 
 ---
+
+## v0.5.1 stable
+
+The remaining instructions apply to v0.5.1.
 
 ## 1. What you need
 
