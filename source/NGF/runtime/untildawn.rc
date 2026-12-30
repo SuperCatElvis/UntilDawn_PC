@@ -9,7 +9,7 @@ BEGIN
     BLOCK "040904b0"
     BEGIN
       VALUE "FileDescription", "Until Dawn (PC runtime)"
-      VALUE "ProductName", "Until Dawn"
+      VALUE "ProductName", "UntilDawn_PC"
       VALUE "OriginalFilename", "UntilDawn.exe"
       VALUE "FileVersion", "0.6.0.3"
       VALUE "ProductVersion", "v0.6.0 Pre-Release 2"

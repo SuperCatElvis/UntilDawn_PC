@@ -1,0 +1,172 @@
+# Test of SignPath code signing: builds our three programs from source, has SignPath sign them with the TEST certificate, checks
+# the signatures and packs a test archive. It publishes nothing: the results are workflow artifacts. No release is made or changed.
+# Runs for a push to the branch signpath-test, or by hand once this file is on the default branch.
+#
+# Later, with the production certificate: set SIGNPATH_POLICY to release-signing and ARCHIVE_SUFFIX to "" (and give the packaging
+# step the shader_seed folder). The signature check then demands trusted, time-stamped signatures.
+name: SignPath test signing
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [signpath-test]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: signpath-test
+  cancel-in-progress: false
+
+env:
+  SIGNPATH_POLICY: test-signing
+  ARCHIVE_SUFFIX: "-TEST-SIGNED"
+  LLVM_VERSION: "23.1.6"
+  LLVM_SHA256: "16af05919cf36958dfb4ddaa4fc4d9d4ff577f5daeb76bc112ea49cd8ced82b2"
+
+jobs:
+  build:
+    name: Build unsigned programs
+    if: github.repository == 'SuperCatElvis/UntilDawn_PC'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    outputs:
+      unsigned-artifact-id: ${{ steps.unsigned.outputs.artifact-id }}
+    steps:
+      - name: Keep the sources' own line endings (the shell scripts need LF)
+        shell: bash
+        run: git config --global core.autocrlf false && git config --global core.eol lf
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c   # v4.9.1
+        with:
+          python-version: "3.12"
+
+      - name: Official LLVM, checked against its SHA-256
+        shell: bash
+        run: |
+          set -euo pipefail
+          f="clang+llvm-${LLVM_VERSION}-x86_64-pc-windows-msvc"
+          cd "$RUNNER_TEMP"
+          curl -sSfL --retry 3 -o llvm.tar.xz "https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/$f.tar.xz"
+          echo "${LLVM_SHA256}  llvm.tar.xz" | sha256sum -c -
+          7z x -so llvm.tar.xz | 7z x -si -ttar > /dev/null
+          test -f "$f/bin/clang.exe"
+          rm llvm.tar.xz
+          cygpath -w "$RUNNER_TEMP/$f/bin" >> "$GITHUB_PATH"
+          echo "LLVM_BIN=$(cygpath -w "$RUNNER_TEMP/$f/bin")" >> "$GITHUB_ENV"
+
+      - name: Build date from the commit
+        shell: bash
+        run: |
+          t="$(git log -1 --format=%ct)"
+          printf 'SOURCE_DATE_EPOCH=%s\nUD_LINK_TIMESTAMP=%s\nTZ=UTC\n' "$t" "$t" >> "$GITHUB_ENV"
+
+      - name: Build UntilDawn.exe
+        shell: powershell
+        run: |
+          & source\NGF\build_windows.ps1 -Tree source\NGF -LlvmBin $env:LLVM_BIN -BuildDir "$env:GITHUB_WORKSPACE\build_main" -Vma -EmbedUpdater
+          if ($LASTEXITCODE -ne 0) { exit 1 }
+          if (-not (Test-Path "$env:GITHUB_WORKSPACE\build_main\build_ok.txt")) { exit 1 }
+
+      - name: Build the launcher, the Language Importer and the two unsigned helper programs
+        shell: bash
+        env:
+          MSYS_NO_PATHCONV: "1"
+          MSYS2_ARG_CONV_EXCL: "*"
+        run: |
+          set -eu
+          export UD_BUILD_DIR="$(cygpath -m "$GITHUB_WORKSPACE")/build_tools"
+          sh source/NGF/runtime/build_langmgr.sh
+          sh source/NGF/runtime/build_langscan.sh
+          sh source/NGF/runtime/build_compat.sh
+          sh source/NGF/launcher/build.sh
+
+      - name: Check and stage exactly the three programs to sign
+        shell: bash
+        run: |
+          python -I source/NGF/tools/signing_check.py stage build_main build_tools source/NGF/launcher to_sign
+          mkdir helpers && cp build_tools/ud_langscan.exe build_tools/ud_compat.exe helpers/
+
+      - name: Upload the three unsigned programs (they lie at the root of the artifact's ZIP)
+        id: unsigned
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
+        with:
+          name: unsigned-programs
+          path: to_sign/*.exe
+          if-no-files-found: error
+          retention-days: 14
+      - name: Upload the helper programs (not submitted for signing)
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
+        with:
+          name: unsigned-helpers
+          path: helpers/*.exe
+          if-no-files-found: error
+          retention-days: 14
+
+  sign:
+    name: Sign, verify, package
+    needs: build
+    runs-on: windows-2022
+    timeout-minutes: 90
+    steps:
+      - name: Keep the sources' own line endings
+        shell: bash
+        run: git config --global core.autocrlf false && git config --global core.eol lf
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262   # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@7f4fc3e22c37d6ff65e88745f38bd3157c663f7c   # v4.9.1
+        with:
+          python-version: "3.12"
+
+      - name: Submit to SignPath and wait for the signed programs
+        id: signpath
+        uses: signpath/github-action-submit-signing-request@f6fab66967157cd0cb21458b70a4dcf0d0c273eb   # v3.3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: 10fadb3a-49be-4452-8916-2471c82fbb77
+          project-slug: UntilDawn_PC
+          artifact-configuration-slug: Until_Dawn_Windows_Executables
+          signing-policy-slug: ${{ env.SIGNPATH_POLICY }}
+          github-artifact-id: ${{ needs.build.outputs.unsigned-artifact-id }}
+          wait-for-completion: true
+          wait-for-completion-timeout-in-seconds: 3600
+          output-artifact-directory: signed
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4.3.0
+        with:
+          name: unsigned-programs
+          path: unsigned
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093   # v4.3.0
+        with:
+          name: unsigned-helpers
+          path: helpers
+
+      - name: The signed programs are the submitted ones plus a signature
+        shell: bash
+        run: python -I source/NGF/tools/signing_check.py compare unsigned signed
+      - name: Windows' own signature check
+        shell: powershell
+        run: |
+          & source\NGF\tools\verify_signatures.ps1 -Dir signed -Policy $env:SIGNPATH_POLICY
+          exit $LASTEXITCODE
+
+      - name: Package, then checksums of the signed files
+        shell: bash
+        env:
+          SIGNING_REQUEST_URL: ${{ steps.signpath.outputs.signing-request-web-url }}
+        run: |
+          set -eu
+          export SOURCE_DATE_EPOCH="$(git log -1 --format=%ct)"
+          python -I source/NGF/tools/package_signed.py signed helpers dist "$ARCHIVE_SUFFIX"
+          cat dist/SHA256SUMS.txt
+          { echo; echo "Signing request: $SIGNING_REQUEST_URL"; echo; echo '```'; cat dist/SHA256SUMS.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02   # v4.6.2
+        with:
+          name: test-signed-package
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 14

@@ -470,6 +470,19 @@ These are future goals and are not guaranteed features or confirmed release plan
 
 ---
 
+## Code signing policy
+
+Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/).
+
+This applies to releases marked as signed in their release notes. Earlier releases, test builds and builds you make yourself are not signed.
+
+- **Authors, reviewers and approvers:** [SuperCatElvis](https://github.com/SuperCatElvis)
+- **What is signed:** only programs built from this repository's source by GitHub Actions. Every release signing request is approved by hand.
+- **Privacy:** see the [privacy policy](PRIVACY.md). By default, the updater contacts GitHub when you start the program; set `update_check = 0` in `Config\settings.ini` to turn this off. The program does not send your game files, saves, settings or logs anywhere.
+- **Removing the program:** back up `savedata\` if you want to keep your progress, then delete the program folder.
+
+---
+
 ## License
 
 See [LICENSE](LICENSE) for the project's license.
